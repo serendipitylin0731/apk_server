@@ -2,7 +2,7 @@
   "name": "apk-preview",
   "displayName": "APK Preview",
   "description": "在 VS Code 中安装并交互预览 APK，自动准备 Android 运行环境，支持手机 / 平板与最近使用缓存。",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {

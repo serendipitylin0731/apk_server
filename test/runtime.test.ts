@@ -119,7 +119,10 @@ test('Android session boots in software mode, installs, switches versions and ha
         } else if (args.includes('uninstall')) child.stdout.write('Success\n');
         else if (args.includes('screencap')) child.stdout.write(png);
         else if (args.includes('am')) child.stdout.write(++activityStarts === 1 ? 'Status: timeout\n' : 'Status: ok\n');
-        else if (args.includes('dumpsys')) child.stdout.write('mCurrentFocus=Window{123 u0 com.example.app/com.example.app.Main}\n');
+        else if (args.includes('dumpsys')) {
+          if (!args.includes('displays')) { child.stderr.write('Foreground focus is exposed by the display dump'); child.finish(1); return; }
+          child.stdout.write('mCurrentFocus=Window{123 u0 com.example.app/com.example.app.Main}\n');
+        }
         else if (args.includes('emu')) emulator?.finish();
       }
       child.finish();

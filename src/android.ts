@@ -110,7 +110,7 @@ export class AndroidSession {
       while (Date.now() - started < 180_000) {
         aborted(signal);
         progress(`等待应用窗口进入前台 · ${Math.floor((Date.now() - started) / 1000)} 秒`);
-        const windows = (await this.adb(['shell', 'dumpsys', 'window', 'windows'], signal)).toString();
+        const windows = (await this.adb(['shell', 'dumpsys', 'window', 'displays'], signal)).toString();
         const focus = windows.split('\n').find(line => line.includes('mCurrentFocus='));
         if (focus?.includes(`${info.packageName}/`)) { return info; }
         await delay(1500, signal);
