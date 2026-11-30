@@ -121,7 +121,7 @@ test('Android session boots in software mode, installs, switches versions and ha
         else if (args.includes('am')) child.stdout.write(++activityStarts === 1 ? 'Status: timeout\n' : 'Status: ok\n');
         else if (args.includes('dumpsys')) {
           if (!args.includes('displays')) { child.stderr.write('Foreground focus is exposed by the display dump'); child.finish(1); return; }
-          child.stdout.write('mCurrentFocus=Window{123 u0 com.example.app/com.example.app.Main}\n');
+          child.stdout.write('mCurrentFocus=Window{456 u0 com.android.permissioncontroller/.GrantPermissionsActivity}\nmFocusedApp=ActivityRecord{123 u0 com.example.app/com.example.app.Main}\n');
         }
         else if (args.includes('emu')) emulator?.finish();
       }

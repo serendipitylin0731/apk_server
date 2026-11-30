@@ -105,14 +105,16 @@ export class AndroidSession {
     if (/Error:|Exception/i.test(launched) || (status && status !== 'ok' && status !== 'timeout')) { throw new Error(`应用启动失败：${launched}`); }
     if (status === 'timeout') {
       // ActivityManager's own short wait can expire while a software-emulated
-      // app is still starting. Confirm its window before declaring failure.
+      // app is still starting. System dialogs can own the focused window while
+      // the app already owns the foreground activity; keep those dialogs usable.
       const started = Date.now();
       while (Date.now() - started < 180_000) {
         aborted(signal);
         progress(`等待应用窗口进入前台 · ${Math.floor((Date.now() - started) / 1000)} 秒`);
         const windows = (await this.adb(['shell', 'dumpsys', 'window', 'displays'], signal)).toString();
         const focus = windows.split('\n').find(line => line.includes('mCurrentFocus='));
-        if (focus?.includes(`${info.packageName}/`)) { return info; }
+        const activity = windows.split('\n').find(line => line.includes('mFocusedApp='));
+        if (focus?.includes(`${info.packageName}/`) || activity?.includes(`${info.packageName}/`)) { return info; }
         await delay(1500, signal);
       }
       throw new Error(`应用窗口长时间未进入前台：${info.packageName}。请检查应用崩溃日志或尝试硬件加速。`);
