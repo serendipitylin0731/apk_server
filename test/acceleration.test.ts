@@ -8,12 +8,15 @@ import { PassThrough } from 'node:stream';
 import childProcess from 'node:child_process';
 import net from 'node:net';
 import { AndroidSession, AndroidOptions, isAccelerationFailure } from '../src/android';
+import * as softwareBoot from '../src/software-boot';
 
-interface Scenario { probeCode?: number; hardwareFailure?: string; softwareFailure?: number; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean }
-async function fixture(t: TestContext, scenario: Scenario, acceleration: AndroidOptions['acceleration'] = 'auto') {
+interface Scenario { probeCode?: number; hardwareFailure?: string; softwareFailure?: number; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean; snapshotFailure?: boolean; nativeColdFallback?: boolean }
+async function fixture(t: TestContext, scenario: Scenario, acceleration: AndroidOptions['acceleration'] = 'auto', quickBoot?: boolean) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-acceleration-'));
   const avdHome = path.join(root, 'avd'); await fs.mkdir(path.join(avdHome, 'preview.avd'), { recursive: true });
+  if (scenario.snapshotFailure || scenario.nativeColdFallback) { const snapshots = path.join(avdHome, 'preview.avd', 'snapshots', 'default_boot'); await fs.mkdir(snapshots, { recursive: true }); await fs.writeFile(path.join(snapshots, 'snapshot.pb'), 'fixture'); }
   const controller = new AbortController();
+  const bootProfile = mock.method(softwareBoot, 'prepareSoftwareBoot', async () => undefined);
   class Child extends EventEmitter {
     pid = 12345;
     stdout = new PassThrough(); stderr = new PassThrough(); exitCode: number | null = null; signalCode: NodeJS.Signals | null = null;
@@ -34,6 +37,8 @@ async function fixture(t: TestContext, scenario: Scenario, acceleration: Android
           child.stdout.write(`accel:\n${scenario.probeCode ?? 0}\nWindows Hypervisor Platform check\naccel\n`);
         } else {
           launches.push({ args: [...args], env: { ...options.env } }); emulator = child;
+          if (scenario.snapshotFailure && !args.includes('-no-snapshot-load')) { child.stderr.write('Snapshot restore failed: invalid saved state'); child.finish(1); }
+          if (scenario.nativeColdFallback) { child.stderr.write('Failed to load snapshot default_boot\nThe emulator is performing a cold boot'); }
           if (args.at(-1) === 'on' && scenario.hardwareFailure) { child.stderr.write(scenario.hardwareFailure); child.finish(1); }
           if (args.at(-1) === 'off' && scenario.softwareFailure) { child.finish(scenario.softwareFailure); }
           return;
@@ -62,10 +67,10 @@ async function fixture(t: TestContext, scenario: Scenario, acceleration: Android
     server.address = () => ({ port }); server.close = callback => callback(); return server;
   }) as unknown as typeof net.createServer);
   const session = new AndroidSession({ sdk: root, adb: 'fixture-adb.exe', emulator: 'fixture-emulator.exe', aapt2: 'fixture-aapt2.exe', image: root,
-    avd: 'preview', avdHome, androidHome: root, api: 35, abi: 'x86_64' }, { acceleration, bootTimeoutSeconds: 60 }, () => undefined);
+    avd: 'preview', avdHome, androidHome: root, api: 35, abi: 'x86_64' }, { acceleration, bootTimeoutSeconds: 60, quickBoot }, () => undefined);
   t.after(async () => {
     try { await session.stop(); }
-    finally { spawned.mock.restore(); ports.mock.restore(); await fs.rm(root, { recursive: true, force: true }); }
+    finally { spawned.mock.restore(); ports.mock.restore(); bootProfile.mock.restore(); await fs.rm(root, { recursive: true, force: true }); }
   });
   const messages: string[] = [];
   return { session, launches, calls, messages, start: () => session.start('app.apk', 'phone', text => messages.push(text), controller.signal) };
@@ -80,6 +85,8 @@ test('auto retries a failed Windows hypervisor startup in software after cleanin
   assert.equal(f.session.executionMode, 'software'); assert.equal(f.launches.length, 2);
   assert.equal(f.launches[0].args.at(-1), 'on'); assert.equal(f.launches[0].env.ANDROID_I_WANT_MY_TCG, undefined);
   assert.equal(f.launches[1].args.at(-1), 'off'); assert.equal(f.launches[1].env.ANDROID_I_WANT_MY_TCG, 'yes');
+  assert.equal(f.launches[0].args[1], 'preview');
+  assert.equal(f.launches[1].args[1], 'preview_software_v1', 'software must not consume hardware-generated CPU caches');
   const cleanup = f.calls.findIndex(args => args.includes('kill-server'));
   const secondStart = f.calls.map(args => args[0] === 'fixture-emulator.exe' && !args.includes('-accel-check')).lastIndexOf(true);
   assert.ok(cleanup >= 0 && cleanup < secondStart);
@@ -93,6 +100,7 @@ test('forced hardware mode preserves a hypervisor failure instead of silently ch
 test('explicit software mode works without probing or enabling an OS hypervisor', async t => {
   const f = await fixture(t, {}, 'software'); await f.start();
   assert.ok(!f.calls.some(args => args.includes('-accel-check'))); assert.equal(f.session.executionMode, 'software');
+  assert.ok(f.launches[0].args.includes('-no-snapshot'), 'TCG must not attempt incompatible RAM snapshots');
 });
 test('an unsupported software runtime reports its native crash instead of retrying forever', async t => {
   const f = await fixture(t, { softwareFailure: 3221225477 }, 'software');
@@ -122,4 +130,19 @@ test('unreachable emulator console still cleans up only the owned process tree',
     assert.equal(forced.length, 1); assert.deepEqual(forced[0].slice(1), ['/PID', '12345', '/T', '/F']);
   } else { assert.equal(forced.length, 0); }
   assert.equal(f.session.executionMode, undefined);
+});
+test('Linux retries an unusable saved state as a cold boot without changing acceleration', { skip: process.platform !== 'linux' }, async t => {
+  const f = await fixture(t, { snapshotFailure: true }); await f.start();
+  assert.equal(f.launches.length, 2); assert.equal(f.launches[0].args.includes('-no-snapshot-load'), false);
+  assert.equal(f.launches[1].args.includes('-no-snapshot-load'), true); assert.equal(f.session.executionMode, 'hardware');
+  assert.ok(f.messages.some(text => text.includes('快照暂不可用')));
+  assert.equal(f.calls.filter(args => args.includes('kill-server')).length, 1, 'old private ADB server is stopped before retry');
+});
+test('disabling Quick Boot forces cold boot and disables snapshot saving', async t => {
+  const f = await fixture(t, {}, 'hardware', false); await f.start(); assert.ok(f.launches[0].args.includes('-no-snapshot'));
+});
+test('Linux lets the emulator finish its own cold fallback without an unnecessary restart', { skip: process.platform !== 'linux' }, async t => {
+  const f = await fixture(t, { nativeColdFallback: true }); await f.start();
+  assert.equal(f.launches.length, 1); assert.equal(f.session.executionMode, 'hardware');
+  assert.ok(f.messages.some(text => text.includes('快照已失效')));
 });

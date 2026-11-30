@@ -9,10 +9,11 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import net from 'node:net';
 import { parseRepository, host, selectPackages } from '../src/repository';
-import { Provisioner } from '../src/provision';
+import { Provisioner, createAvd } from '../src/provision';
 import { extractZip, safeZipPath } from '../src/zip';
 import { AndroidSession, parseBadging, profiles, shellQuote } from '../src/android';
 import { run } from '../src/process';
+import * as softwareBoot from '../src/software-boot';
 import { mockHttp, packageXml, repositoryXml, zip } from './helpers';
 
 test('repository selects stable packages and the right CPU / OS archive', () => {
@@ -76,6 +77,16 @@ test('ZIP extraction preserves supported file metadata and rejects unsafe paths'
   const bad = path.join(root, 'bad.zip'); await fs.writeFile(bad, zip({ 'bin/alias': '../../escape' }, { 'bin/alias': 0o120777 }));
   await assert.rejects(extractZip(bad, path.join(root, 'bad')), /超出解压目录/);
 });
+test('recreating an AVD preserves an expanded partition required by its snapshot', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-partition-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const runtime = { sdk: root, adb: '', emulator: '', aapt2: '', image: root, avd: 'preview', avdHome: root, androidHome: path.join(root, 'home'), api: 35, abi: 'x86_64' };
+  const avd = path.join(root, 'preview.avd'), snapshot = path.join(avd, 'snapshots/default_boot'); await fs.mkdir(snapshot, { recursive: true });
+  await fs.writeFile(path.join(avd, 'config.ini'), 'disk.dataPartition.size=4G\n');
+  await fs.writeFile(path.join(snapshot, 'hardware.ini'), 'disk.dataPartition.size = 6g\n');
+  await createAvd(runtime); assert.match(await fs.readFile(path.join(avd, 'config.ini'), 'utf8'), /disk.dataPartition.size=6g/);
+  await fs.writeFile(path.join(avd, 'hardware-qemu.ini'), 'disk.dataPartition.size = 8589934592\n');
+  await createAvd(runtime); assert.match(await fs.readFile(path.join(avd, 'config.ini'), 'utf8'), /disk.dataPartition.size=8589934592/);
+});
 test('APK metadata and display modes use real Android package and tablet density', () => {
   assert.deepEqual(parseBadging("package: name='com.example.app' versionCode='2' versionName='1.2'\napplication-label:'Example'\nlaunchable-activity: name='com.example.app.Main'"), { packageName: 'com.example.app', activity: 'com.example.app.Main', version: '1.2', label: 'Example' });
   assert.throws(() => parseBadging("package: name='com.example.app'"), /Activity/);
@@ -102,6 +113,8 @@ test('child command execution supports cancellation, timeout, and nonzero exits'
   } finally { mocked.mock.restore(); }
 });
 test('Android session boots in software mode, installs, switches versions and handles input without rebooting', async t => {
+  const bootProfile = mock.method(softwareBoot, 'prepareSoftwareBoot', async () => 'software-ramdisk.img');
+  t.after(() => { bootProfile.mock.restore(); });
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-session-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
   const avdHome = path.join(root, 'avd'); await fs.mkdir(path.join(avdHome, 'preview.avd'), { recursive: true });
   const runtime = { sdk: root, adb: 'fixture-adb', emulator: 'fixture-emulator', aapt2: 'fixture-aapt2', image: root, avd: 'preview', avdHome, androidHome: root, api: 35, abi: 'x86_64' };
@@ -121,7 +134,10 @@ test('Android session boots in software mode, installs, switches versions and ha
         if (args.includes('-accel-check')) { child.stderr.write('No KVM available'); child.finish(1); return; }
         launches++; emulator = child; assert.equal(options.env.ANDROID_I_WANT_MY_TCG, 'yes'); assert.ok(args.includes('off')); return;
       } else if (file === 'fixture-adb') {
-        if (args.includes('getprop')) child.stdout.write('1\n');
+        if (args.some(arg => arg.includes('setprop pm.dexopt.'))) child.stdout.write('skip\n');
+        else if (args.includes('getprop')) child.stdout.write('1\n');
+        else if (args.includes('pm') && args.includes('path')) child.stdout.write('package:/data/app/example/base.apk\n');
+        else if (args.includes('sha256sum')) child.stdout.write('f'.repeat(64) + '  /data/app/example/base.apk\n');
         else if (args.includes('install')) {
           installs++;
           if (installs === 2 && !forcedDowngrade) { forcedDowngrade = true; child.stderr.write('INSTALL_FAILED_VERSION_DOWNGRADE'); child.finish(1); return; }
@@ -154,6 +170,18 @@ test('Android session boots in software mode, installs, switches versions and ha
   await session.input({ type: 'text', text: "$(id)'" }, { width: 720, height: 1280 });
   await session.start('v2.apk', 'tablet', text => messages.push(text), signal);
   assert.equal(launches, 1); assert.equal(installs, 3); assert.ok(messages.some(text => text.includes('重置')));
+  const displayCommands = commands.filter(args => args.includes('wm')).length;
+  await session.start('v2.apk', 'tablet', text => messages.push(text), signal, 'f'.repeat(64));
+  assert.equal(installs, 3, 'identical installed APK must skip package installation');
+  assert.equal(commands.filter(args => args.includes('wm')).length, displayCommands, 'unchanged screen profile must not restart display configuration');
+  assert.ok(!commands.some(args => args.includes('force-stop')), 'reopening identical content must preserve the running app');
+  await session.start('changed.apk', 'tablet', text => messages.push(text), signal, 'e'.repeat(64));
+  assert.equal(installs, 4, 'same package with changed content must still install');
+  if (process.platform === 'linux') {
+    assert.ok(commands.some(args => args.includes('-ramdisk') && args.includes('software-ramdisk.img')));
+    assert.ok(commands.some(args => args.includes('root')), 'software boot configures only its private guest');
+    assert.ok(commands.some(args => args.some(arg => arg.includes('setprop pm.dexopt.first-boot skip'))));
+  }
   assert.ok(messages.some(text => text.includes('等待应用窗口')), 'a slow launch must wait for the app window instead of failing immediately');
   assert.ok(commands.some(args => args.includes('dumpsys') && args.includes('window')));
   assert.ok(commands.some(args => args.includes('density') && args.includes('240')));

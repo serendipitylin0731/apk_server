@@ -141,13 +141,13 @@ class Preview implements vscode.Disposable {
           this.history = await this.cache!.list(); await this.state();
           const config = vscode.workspace.getConfiguration('apkPreview');
           const runtime = await new Provisioner(this.root!, (packages, total) => this.consent(packages, total)).ensure(config.get<number>('androidApi', 35), progress, controller.signal);
-          const sessionKey = `${runtime.sdk}:${config.get('acceleration')}:${config.get('bootTimeoutSeconds')}`;
+          const sessionKey = `${runtime.sdk}:${config.get('acceleration')}:${config.get('bootTimeoutSeconds')}:${config.get('quickBoot')}`;
           if (this.session && this.sessionKey !== sessionKey) { await this.session.stop(); this.session = undefined; }
           if (!this.session) {
-            this.session = new AndroidSession(runtime, { acceleration: config.get('acceleration', 'auto'), bootTimeoutSeconds: config.get('bootTimeoutSeconds', 900) }, line => this.output.appendLine(line));
+            this.session = new AndroidSession(runtime, { acceleration: config.get('acceleration', 'auto'), bootTimeoutSeconds: config.get('bootTimeoutSeconds', 900), quickBoot: config.get('quickBoot', true) }, line => this.output.appendLine(line));
             this.sessionKey = sessionKey;
           }
-          this.app = await this.session.start(this.cache!.file(entry), this.mode, progress, controller.signal);
+          this.app = await this.session.start(this.cache!.file(entry), this.mode, progress, controller.signal, entry.sha256);
           this.ready = true;
         } finally { subscription.dispose(); }
       });

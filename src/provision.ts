@@ -84,16 +84,31 @@ export class Provisioner {
     return fs.stat(file).then(stat => stat.isFile(), () => false);
   }
   private async createAvd(runtime: RuntimePaths): Promise<void> {
-    const avd = path.join(runtime.avdHome, `${runtime.avd}.avd`);
-    await fs.mkdir(avd, { recursive: true }); await fs.mkdir(runtime.androidHome, { recursive: true });
-    await fs.writeFile(path.join(runtime.avdHome, `${runtime.avd}.ini`), `avd.ini.encoding=UTF-8\npath=${avd}\ntarget=android-${runtime.api}\n`);
-    const config = {
-      'avd.ini.encoding': 'UTF-8', 'AvdId': runtime.avd, 'avd.ini.displayname': 'APK Preview',
-      'image.sysdir.1': runtime.image + path.sep, 'abi.type': runtime.abi, 'hw.cpu.arch': runtime.abi === 'arm64-v8a' ? 'arm64' : 'x86_64',
-      'hw.cpu.ncore': '2', 'hw.ramSize': '2048', 'vm.heapSize': '256', 'hw.lcd.width': '720', 'hw.lcd.height': '1280', 'hw.lcd.density': '320',
-      'hw.gpu.enabled': 'yes', 'hw.gpu.mode': 'swiftshader', 'hw.keyboard': 'yes', 'hw.mainKeys': 'no',
-      'disk.dataPartition.size': '4G', 'showDeviceFrame': 'no', 'fastboot.forceColdBoot': 'yes', 'tag.id': 'google_apis', 'tag.display': 'Google APIs'
-    };
-    await fs.writeFile(path.join(avd, 'config.ini'), Object.entries(config).map(([k, v]) => `${k}=${v}`).join('\n') + '\n');
+    await createAvd(runtime);
   }
+}
+export async function createAvd(runtime: RuntimePaths): Promise<void> {
+  const avd = path.join(runtime.avdHome, `${runtime.avd}.avd`);
+  await fs.mkdir(avd, { recursive: true }); await fs.mkdir(runtime.androidHome, { recursive: true });
+  // The emulator can expand its initial data partition (e.g. 4 -> 6 GiB).
+  // Reverting that size makes the saved hardware configuration incompatible.
+  const previous = await Promise.all(['config.ini', 'hardware-qemu.ini', path.join('snapshots', 'default_boot', 'hardware.ini')]
+    .map(file => fs.readFile(path.join(avd, file), 'utf8').catch(() => '')));
+  let partition = '4G', partitionBytes = 4 * 1024 ** 3;
+  for (const ini of previous) {
+    const size = /^disk\.dataPartition\.size\s*=\s*(\d+)([kmg]?)\s*$/im.exec(ini);
+    if (!size) { continue; }
+    const power = size[2] ? 'kmg'.indexOf(size[2].toLowerCase()) + 1 : 0;
+    const bytes = Number(size[1]) * 1024 ** power;
+    if (Number.isSafeInteger(bytes) && bytes > partitionBytes) { partition = size[1] + size[2]; partitionBytes = bytes; }
+  }
+  await fs.writeFile(path.join(runtime.avdHome, `${runtime.avd}.ini`), `avd.ini.encoding=UTF-8\npath=${avd}\ntarget=android-${runtime.api}\n`);
+  const config = {
+    'avd.ini.encoding': 'UTF-8', 'AvdId': runtime.avd, 'avd.ini.displayname': 'APK Preview',
+    'image.sysdir.1': runtime.image + path.sep, 'abi.type': runtime.abi, 'hw.cpu.arch': runtime.abi === 'arm64-v8a' ? 'arm64' : 'x86_64',
+    'hw.cpu.ncore': '2', 'hw.ramSize': '2048', 'vm.heapSize': '256', 'hw.lcd.width': '720', 'hw.lcd.height': '1280', 'hw.lcd.density': '320',
+    'hw.gpu.enabled': 'yes', 'hw.gpu.mode': 'swiftshader', 'hw.keyboard': 'yes', 'hw.mainKeys': 'no',
+    'disk.dataPartition.size': partition, 'showDeviceFrame': 'no', 'fastboot.forceColdBoot': process.platform === 'linux' ? 'no' : 'yes', 'tag.id': 'google_apis', 'tag.display': 'Google APIs'
+  };
+  await fs.writeFile(path.join(avd, 'config.ini'), Object.entries(config).map(([k, v]) => `${k}=${v}`).join('\n') + '\n');
 }

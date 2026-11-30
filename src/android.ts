@@ -4,11 +4,12 @@ import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { acquireLock, delay } from './io';
 import { run } from './process';
-import { RuntimePaths } from './provision';
+import { createAvd, RuntimePaths } from './provision';
+import { prepareSoftwareBoot } from './software-boot';
 import { aborted, message, Mode, Progress } from './types';
 
 export interface AppInfo { packageName: string; activity: string; version: string; label: string }
-export interface AndroidOptions { acceleration: 'auto' | 'software' | 'hardware'; bootTimeoutSeconds: number }
+export interface AndroidOptions { acceleration: 'auto' | 'software' | 'hardware'; bootTimeoutSeconds: number; quickBoot?: boolean }
 export type ExecutionMode = 'hardware' | 'software';
 export function isAccelerationFailure(diagnostics: string): boolean {
   return diagnostics.split('\n').some(line =>
@@ -34,24 +35,29 @@ export class AndroidSession {
   private control = Promise.resolve();
   private stopPromise?: Promise<void>;
   private booted = false;
+  private screenMode?: Mode;
   private selectedMode?: ExecutionMode;
+  private activeAvd: string;
   private releaseLock?: () => Promise<void>;
   get executionMode(): ExecutionMode | undefined { return this.selectedMode; }
+  // SDK 37's TCG snapshots fail RAM-state validation even after a full boot.
+  // Only enable snapshots for the hardware path validated on Linux.
+  private get quickBoot(): boolean { return process.platform === 'linux' && this.selectedMode === 'hardware' && this.options.quickBoot !== false; }
   constructor(private readonly runtime: RuntimePaths, private readonly options: AndroidOptions, private readonly log: (line: string) => void) {
+    this.activeAvd = runtime.avd;
     this.env = { ...process.env, ANDROID_HOME: runtime.sdk, ANDROID_SDK_ROOT: runtime.sdk, ANDROID_AVD_HOME: runtime.avdHome,
       ANDROID_USER_HOME: runtime.androidHome, ANDROID_EMULATOR_HOME: runtime.androidHome,
       // Keep ADB keys/state inside the plugin's runtime instead of changing ~/.android.
       ANDROID_SDK_HOME: path.dirname(runtime.androidHome) };
   }
-  async start(apk: string, mode: Mode, progress: Progress, signal: AbortSignal): Promise<AppInfo> {
+  async start(apk: string, mode: Mode, progress: Progress, signal: AbortSignal, sha256?: string): Promise<AppInfo> {
     const info = parseBadging((await run(this.runtime.aapt2, ['dump', 'badging', apk], { signal })).toString());
     if (!this.booted) { await this.boot(progress, signal); }
     await this.setMode(mode, signal);
-    return this.install(apk, info, progress, signal);
+    return this.install(apk, info, progress, signal, sha256);
   }
   private async boot(progress: Progress, signal: AbortSignal): Promise<void> {
     progress('正在准备独立 Android 设备（其他窗口使用时会等待）');
-    this.releaseLock = await acquireLock(path.join(this.runtime.avdHome, `${this.runtime.avd}.session.lock`), signal);
     progress('正在检查 Android 运行方式');
     let software = this.options.acceleration === 'software';
     if (this.options.acceleration !== 'software') {
@@ -69,19 +75,41 @@ export class AndroidSession {
         software = true;
       }
     }
-    try { await this.launch(software, progress, signal); }
+    await this.acquireDevice(software, signal);
+    try { await this.launchWithRecovery(software, progress, signal); }
     catch (error) {
       aborted(signal);
       if (software || this.options.acceleration !== 'auto' || !isAccelerationFailure(this.diagnostics)) { throw error; }
       this.log(`硬件加速启动失败，正在切换软件兼容模式：${message(error)}`);
       progress('硬件加速暂不可用，自动切换软件兼容模式');
-      // Keep the AVD lease while terminating the failed attempt. A retry must
-      // never race another window or reuse a live Windows QEMU process tree.
+      // Keep the old lease until the process has stopped, then use a separate
+      // software AVD: hardware-generated ART/CPU caches are not TCG-compatible.
       await this.stopEmulator();
-      await this.launch(true, progress, signal);
+      await this.acquireDevice(true, signal);
+      await this.launchWithRecovery(true, progress, signal);
     }
   }
-  private async launch(software: boolean, progress: Progress, signal: AbortSignal): Promise<void> {
+  private async acquireDevice(software: boolean, signal: AbortSignal): Promise<void> {
+    await this.releaseLock?.(); this.releaseLock = undefined;
+    this.activeAvd = software ? `${this.runtime.avd}_software_v1` : this.runtime.avd;
+    this.selectedMode = software ? 'software' : 'hardware';
+    this.releaseLock = await acquireLock(path.join(this.runtime.avdHome, `${this.activeAvd}.session.lock`), signal);
+    if (software) { await createAvd({ ...this.runtime, avd: this.activeAvd }); }
+  }
+  private async launchWithRecovery(software: boolean, progress: Progress, signal: AbortSignal): Promise<void> {
+    const snapshot = path.join(this.runtime.avdHome, `${this.activeAvd}.avd`, 'snapshots', 'default_boot', 'snapshot.pb');
+    const restoring = this.quickBoot && await fs.stat(snapshot).then(stat => stat.isFile(), () => false);
+    try { await this.launch(software, progress, signal, false, restoring); }
+    catch (error) {
+      aborted(signal);
+      if (!restoring || isAccelerationFailure(this.diagnostics)) { throw error; }
+      this.log(`设备快照启动失败，改为冷启动：${message(error)}`);
+      progress('设备快照暂不可用，正在重新启动 Android');
+      await this.stopEmulator();
+      await this.launch(software, progress, signal, true);
+    }
+  }
+  private async launch(software: boolean, progress: Progress, signal: AbortSignal, cold = false, restoring = false): Promise<void> {
     aborted(signal);
     this.diagnostics = '';
     this.selectedMode = software ? 'software' : 'hardware';
@@ -90,11 +118,18 @@ export class AndroidSession {
     this.env.ANDROID_ADB_SERVER_PORT = String(this.serverPort);
     this.env.ADB_SERVER_SOCKET = `tcp:localhost:${this.serverPort}`;
     // This unattended runtime must not wait for the SDK's metrics consent UI.
-    const args = ['-avd', this.runtime.avd, '-port', String(port), '-no-window', '-no-metrics', '-no-audio', '-no-boot-anim', '-no-snapshot', '-gpu', 'swiftshader', '-accel', software ? 'off' : 'on'];
+    let ramdisk: string | undefined;
+    if (software && process.platform === 'linux') {
+      try { ramdisk = await prepareSoftwareBoot(this.runtime.image, this.runtime.api, progress, signal); }
+      catch (error) { aborted(signal); this.log(`启动优化配置不可用，使用官方启动配置：${message(error)}`); }
+    }
+    const args = ['-avd', this.activeAvd, '-port', String(port), '-no-window', '-no-metrics', '-no-audio', '-no-boot-anim',
+      ...(this.quickBoot ? cold ? ['-no-snapshot-load'] : [] : ['-no-snapshot']), '-gpu', 'swiftshader',
+      ...(software ? ['-cores', '2'] : []), ...(ramdisk ? ['-ramdisk', ramdisk] : []), '-accel', software ? 'off' : 'on'];
     if (software) { this.env.ANDROID_I_WANT_MY_TCG = 'yes'; }
     else { delete this.env.ANDROID_I_WANT_MY_TCG; }
     this.log(`启动 Android ${this.runtime.api} (${this.runtime.abi}), ${software ? '纯软件模式' : '硬件加速'}，设备 ${this.serial}`);
-    progress(software ? '正在启动 Android（软件兼容模式，首次启动较慢）' : '正在启动 Android（硬件加速）');
+    progress(restoring ? '正在恢复 Android 设备快照' : software ? '正在启动 Android（软件兼容模式，首次启动较慢）' : '正在启动 Android（硬件加速）');
     await run(this.runtime.adb, ['-P', String(this.serverPort), 'start-server'], { env: this.env, signal });
     aborted(signal);
     this.process = spawn(this.runtime.emulator, args, { env: this.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -102,7 +137,13 @@ export class AndroidSession {
     this.process.on('error', error => { spawnError = error; });
     const output = (chunk: Buffer) => { const line = chunk.toString(); this.diagnostics = (this.diagnostics + line).slice(-12_000); this.log(line); };
     this.process.stdout?.on('data', output); this.process.stderr?.on('data', output);
-    const start = Date.now();
+    const start = Date.now(); let configured = !ramdisk; let rooted = false;
+    const detectColdFallback = () => {
+      if (restoring && /Failed to load snapshot|starting from scratch|performing a cold boot/i.test(this.diagnostics)) {
+        // Keep the emulator's own cold boot alive beyond the restore deadline.
+        restoring = false; progress('设备快照已失效，正在重新启动 Android');
+      }
+    };
     while (true) {
       aborted(signal);
       if (spawnError) { throw spawnError; }
@@ -113,31 +154,67 @@ export class AndroidSession {
         throw new Error(`Android 启动失败（退出状态 ${exit}）。${detail}${this.diagnostics}`);
       }
       if (!software && isAccelerationFailure(this.diagnostics)) { throw new Error(`硬件加速无法启动。${this.diagnostics}`); }
-      if (Date.now() - start > this.options.bootTimeoutSeconds * 1000) { throw new Error(`Android 启动超时。纯软件模式较慢，可增加 bootTimeoutSeconds 或启用系统虚拟化。${this.diagnostics}`); }
+      detectColdFallback();
+      const timeout = restoring ? Math.min(this.options.bootTimeoutSeconds, 90) : this.options.bootTimeoutSeconds;
+      if (Date.now() - start > timeout * 1000) { throw new Error(`Android 启动超时。纯软件模式较慢，可增加 bootTimeoutSeconds 或启用系统虚拟化。${this.diagnostics}`); }
       try {
-        if ((await this.adb(['shell', 'getprop', 'sys.boot_completed'], signal, 5000)).toString().trim() === '1') { break; }
+        const completed = (await this.adb(['shell', 'getprop', 'sys.boot_completed'], signal, 5000)).toString().trim() === '1';
+        detectColdFallback();
+        if (!configured) {
+          if (!rooted) {
+            // Google APIs userdebug images permit root ADB in this private
+            // emulator. No host permissions or external device are changed.
+            const result = (await this.adb(['root'], signal, 5000)).toString(); rooted = true;
+            if (/cannot run as root/i.test(result)) { configured = true; this.log('此镜像保留默认的应用编译策略。'); }
+            else { await delay(1500, signal); }
+          }
+          if (!configured) {
+            const policy = ['first-boot', 'boot-after-ota', 'boot-after-mainline-update', 'post-boot', 'bg-dexopt', 'install'].map(reason => `setprop pm.dexopt.${reason} skip`).join('; ');
+            const result = (await this.adb(['shell', `${policy}; getprop pm.dexopt.install`], signal, 5000)).toString().trim();
+            if (result === 'skip') { configured = true; this.log('软件设备使用按需编译策略。'); }
+          }
+        }
+        if (completed) { break; }
       } catch { aborted(signal); }
       progress(`等待 Android 启动${software ? '（纯软件模式）' : ''} · ${Math.floor((Date.now() - start) / 1000)} 秒`);
       await delay(1500, signal);
     }
-    await this.adb(['shell', 'input', 'keyevent', '82'], signal);
+    await this.adb(['shell', 'wm', 'dismiss-keyguard'], signal);
     this.booted = true;
   }
-  private async install(apk: string, info: AppInfo, progress: Progress, signal: AbortSignal): Promise<AppInfo> {
-    progress(`正在安装 ${info.label}${info.version ? ' · ' + info.version : ''}`);
-    let installed: string;
-    try { installed = (await this.adb(['install', '-r', '-d', apk], signal, 180_000)).toString(); }
-    catch (error) {
-      aborted(signal);
-      if (!/INSTALL_FAILED_VERSION_DOWNGRADE|INSTALL_FAILED_UPDATE_INCOMPATIBLE/.test((error as Error).message)) { throw error; }
-      // Only our private AVD is touched. Release APK downgrades and different
-      // signing keys need a fresh install; Android otherwise refuses the switch.
-      progress('版本或签名不兼容，正在重置此应用的预览数据');
-      const removed = (await this.adb(['uninstall', info.packageName], signal)).toString();
-      if (!/Success/.test(removed)) { throw new Error(`无法重置预览应用：${removed}`); }
-      installed = (await this.adb(['install', apk], signal, 180_000)).toString();
+  private async installed(info: AppInfo, sha256: string | undefined, signal: AbortSignal): Promise<boolean> {
+    if (!sha256 || !/^[a-f0-9]{64}$/.test(sha256)) { return false; }
+    try {
+      const paths = (await this.adb(['shell', 'pm', 'path', info.packageName], signal)).toString().trim().split(/\r?\n/);
+      if (paths.length !== 1 || !/^package:\/[^\r\n]+\.apk$/.test(paths[0])) { return false; }
+      const checksum = (await this.adb(['shell', 'sha256sum', shellQuote(paths[0].slice('package:'.length))], signal)).toString();
+      return checksum.split(/\s/)[0] === sha256;
+    } catch { aborted(signal); return false; }
+  }
+  private async install(apk: string, info: AppInfo, progress: Progress, signal: AbortSignal, sha256?: string): Promise<AppInfo> {
+    if (await this.installed(info, sha256, signal)) {
+      progress('APK 已安装且内容一致，正在直接打开');
+    } else {
+      progress(`正在安装 ${info.label}${info.version ? ' · ' + info.version : ''}`);
+      // Push then install in software mode: a slow guest can otherwise stall the
+      // streamed package-install pipe. Include time for first-use dex compilation.
+      const installFlags = this.selectedMode === 'software' ? ['--no-streaming'] : [];
+      const installTimeout = this.selectedMode === 'software' ? 600_000 : 180_000;
+      let installed: string;
+      try { installed = (await this.adb(['install', ...installFlags, '-r', '-d', apk], signal, installTimeout)).toString(); }
+      catch (error) {
+        aborted(signal);
+        if (!/INSTALL_FAILED_VERSION_DOWNGRADE|INSTALL_FAILED_UPDATE_INCOMPATIBLE/.test((error as Error).message)) { throw error; }
+        // Only our private AVD is touched. Release APK downgrades and different
+        // signing keys need a fresh install; Android otherwise refuses the switch.
+        progress('版本或签名不兼容，正在重置此应用的预览数据');
+        const removed = (await this.adb(['uninstall', info.packageName], signal)).toString();
+        if (!/Success/.test(removed)) { throw new Error(`无法重置预览应用：${removed}`); }
+        progress(`正在安装 ${info.label}${info.version ? ' · ' + info.version : ''}`);
+        installed = (await this.adb(['install', ...installFlags, apk], signal, installTimeout)).toString();
+      }
+      if (!/Success/.test(installed)) { throw new Error(`APK 安装失败：${installed}`); }
     }
-    if (!/Success/.test(installed)) { throw new Error(`APK 安装失败：${installed}`); }
     progress('正在启动应用');
     const launched = (await this.adb(['shell', 'am', 'start', '-W', '-n', `${info.packageName}/${info.activity}`], signal, 120_000)).toString();
     const status = /^Status:\s*(\S+)/im.exec(launched)?.[1].toLowerCase();
@@ -161,15 +238,16 @@ export class AndroidSession {
     return info;
   }
   async setMode(mode: Mode, signal?: AbortSignal): Promise<void> {
+    if (this.screenMode === mode) { return; }
+    this.screenMode = undefined;
     const profile = profiles[mode];
-    await this.adb(['shell', 'wm', 'size', profile.size], signal);
-    await this.adb(['shell', 'wm', 'density', profile.density], signal);
     const rotationCommand = this.runtime.api <= 30 ? 'set-user-rotation' : 'user-rotation';
-    await this.adb(['shell', 'wm', rotationCommand, 'lock', profile.rotation], signal);
+    await this.adb(['shell', 'wm', 'size', profile.size, '&&', 'wm', 'density', profile.density, '&&', 'wm', rotationCommand, 'lock', profile.rotation], signal);
     await delay(400, signal);
+    this.screenMode = mode;
   }
   async frame(): Promise<Buffer> {
-    const png = await this.adb(['exec-out', 'screencap', '-p'], this.captureController.signal, 15_000);
+    const png = await this.adb(['exec-out', 'screencap', '-p'], this.captureController.signal, this.selectedMode === 'software' ? 60_000 : 15_000);
     if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) { throw new Error('Android 返回了无效的截图。'); }
     return png;
   }
@@ -205,8 +283,9 @@ export class AndroidSession {
   private async stopEmulator(): Promise<void> {
     const child = this.process;
     if (child && child.exitCode === null && child.signalCode === null) {
-      try { await this.adb(['emu', 'kill'], undefined, 5000); } catch { await this.killEmulator(child); }
-      await this.waitForExit(child, 5000);
+      const exitTimeout = this.quickBoot && this.booted ? 30_000 : 5000;
+      try { await this.adb(['emu', 'kill'], undefined, exitTimeout); } catch { await this.killEmulator(child); }
+      await this.waitForExit(child, exitTimeout);
       if (child.exitCode === null && child.signalCode === null) {
         await this.killEmulator(child);
         await this.waitForExit(child, 5000);
@@ -216,11 +295,12 @@ export class AndroidSession {
     if (this.serverPort) { await run(this.runtime.adb, ['-P', String(this.serverPort), 'kill-server'], { env: this.env, timeout: 5000 }).catch(error => this.log(String(error))); }
     this.process = undefined;
     this.booted = false;
+    this.screenMode = undefined;
     this.serverPort = 0;
     this.serial = '';
     // Remove stale locks only after our emulator has exited.
     if (this.releaseLock && (!child || child.exitCode !== null || child.signalCode !== null)) {
-      const avd = path.join(this.runtime.avdHome, `${this.runtime.avd}.avd`);
+      const avd = path.join(this.runtime.avdHome, `${this.activeAvd}.avd`);
       for (const name of await fs.readdir(avd).catch(() => [])) { if (name.endsWith('.lock')) { await fs.rm(path.join(avd, name), { recursive: true, force: true }); } }
     }
   }
