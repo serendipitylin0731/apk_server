@@ -5,10 +5,16 @@ import * as fs from 'node:fs/promises';
 import { acquireLock, delay } from './io';
 import { run } from './process';
 import { RuntimePaths } from './provision';
-import { aborted, Mode, Progress } from './types';
+import { aborted, message, Mode, Progress } from './types';
 
 export interface AppInfo { packageName: string; activity: string; version: string; label: string }
 export interface AndroidOptions { acceleration: 'auto' | 'software' | 'hardware'; bootTimeoutSeconds: number }
+export type ExecutionMode = 'hardware' | 'software';
+export function isAccelerationFailure(diagnostics: string): boolean {
+  return diagnostics.split('\n').some(line =>
+    /\b(?:KVM|WHPX|WHP|HVF|HAXM|AEHD|VT-x|AMD-V|SVM)\b|hypervisor|hardware accel/i.test(line)
+    && /fail|unavailable|disabled|unsupported|not (?:available|installed|usable|supported)|permission denied|doesn't have|cannot|could not|requires hardware/i.test(line));
+}
 export const profiles = { phone: { size: '720x1280', density: '320', rotation: '0' }, tablet: { size: '1200x1920', density: '240', rotation: '1' } } as const;
 export function parseBadging(output: string): AppInfo {
   const packageName = /^package:.*?name='([^']+)'/m.exec(output)?.[1] ?? '';
@@ -28,7 +34,9 @@ export class AndroidSession {
   private control = Promise.resolve();
   private stopPromise?: Promise<void>;
   private booted = false;
+  private selectedMode?: ExecutionMode;
   private releaseLock?: () => Promise<void>;
+  get executionMode(): ExecutionMode | undefined { return this.selectedMode; }
   constructor(private readonly runtime: RuntimePaths, private readonly options: AndroidOptions, private readonly log: (line: string) => void) {
     this.env = { ...process.env, ANDROID_HOME: runtime.sdk, ANDROID_SDK_ROOT: runtime.sdk, ANDROID_AVD_HOME: runtime.avdHome,
       ANDROID_USER_HOME: runtime.androidHome, ANDROID_EMULATOR_HOME: runtime.androidHome,
@@ -47,21 +55,45 @@ export class AndroidSession {
     progress('正在检查 Android 运行方式');
     let software = this.options.acceleration === 'software';
     if (this.options.acceleration !== 'software') {
-      try { await run(this.runtime.emulator, ['-accel-check'], { env: this.env, signal }); }
+      try {
+        const result = (await run(this.runtime.emulator, ['-accel-check'], { env: this.env, signal })).toString();
+        // Some SDK releases report an unavailable hypervisor in stdout while
+        // returning a successful process exit code.
+        const code = /^\s*accel:\s*[\r\n]+\s*(-?\d+)/im.exec(result)?.[1];
+        if (code !== undefined && Number(code) !== 0) { throw new Error(result.trim()); }
+      }
       catch (error) {
         aborted(signal);
         if (this.options.acceleration === 'hardware') { throw new Error(`硬件加速不可用，可在设置中切换到 auto / software。${(error as Error).message}`); }
+        this.log(`硬件加速检查未通过，使用软件兼容模式：${message(error)}`);
         software = true;
       }
     }
+    try { await this.launch(software, progress, signal); }
+    catch (error) {
+      aborted(signal);
+      if (software || this.options.acceleration !== 'auto' || !isAccelerationFailure(this.diagnostics)) { throw error; }
+      this.log(`硬件加速启动失败，正在切换软件兼容模式：${message(error)}`);
+      progress('硬件加速暂不可用，自动切换软件兼容模式');
+      // Keep the AVD lease while terminating the failed attempt. A retry must
+      // never race another window or reuse a live Windows QEMU process tree.
+      await this.stopEmulator();
+      await this.launch(true, progress, signal);
+    }
+  }
+  private async launch(software: boolean, progress: Progress, signal: AbortSignal): Promise<void> {
+    aborted(signal);
+    this.diagnostics = '';
+    this.selectedMode = software ? 'software' : 'hardware';
     this.serverPort = await this.freePort();
     const port = await this.emulatorPort(); this.serial = `emulator-${port}`;
     this.env.ANDROID_ADB_SERVER_PORT = String(this.serverPort);
     this.env.ADB_SERVER_SOCKET = `tcp:localhost:${this.serverPort}`;
     const args = ['-avd', this.runtime.avd, '-port', String(port), '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-gpu', 'swiftshader', '-accel', software ? 'off' : 'on'];
     if (software) { this.env.ANDROID_I_WANT_MY_TCG = 'yes'; }
+    else { delete this.env.ANDROID_I_WANT_MY_TCG; }
     this.log(`启动 Android ${this.runtime.api} (${this.runtime.abi}), ${software ? '纯软件模式' : '硬件加速'}，设备 ${this.serial}`);
-    progress(software ? '正在启动 Android（纯软件模式，首次可能需要数分钟）' : '正在启动 Android');
+    progress(software ? '正在启动 Android（软件兼容模式，首次启动较慢）' : '正在启动 Android（硬件加速）');
     await run(this.runtime.adb, ['-P', String(this.serverPort), 'start-server'], { env: this.env, signal });
     aborted(signal);
     this.process = spawn(this.runtime.emulator, args, { env: this.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -74,6 +106,7 @@ export class AndroidSession {
       aborted(signal);
       if (spawnError) { throw spawnError; }
       if (this.process.exitCode !== null || this.process.signalCode !== null) { throw new Error(`Android 启动失败。${this.diagnostics}`); }
+      if (!software && isAccelerationFailure(this.diagnostics)) { throw new Error(`硬件加速无法启动。${this.diagnostics}`); }
       if (Date.now() - start > this.options.bootTimeoutSeconds * 1000) { throw new Error(`Android 启动超时。纯软件模式较慢，可增加 bootTimeoutSeconds 或启用系统虚拟化。${this.diagnostics}`); }
       try {
         if ((await this.adb(['shell', 'getprop', 'sys.boot_completed'], signal, 5000)).toString().trim() === '1') { break; }
@@ -159,21 +192,46 @@ export class AndroidSession {
   stop(): Promise<void> { return this.stopPromise ??= this.stopInternal(); }
   private async stopInternal(): Promise<void> {
     this.captureController.abort();
+    await this.stopEmulator();
+    this.selectedMode = undefined;
+    await this.releaseLock?.(); this.releaseLock = undefined;
+  }
+  private async stopEmulator(): Promise<void> {
     const child = this.process;
     if (child && child.exitCode === null && child.signalCode === null) {
-      try { await this.adb(['emu', 'kill'], undefined, 5000); } catch { child.kill(); }
-      await Promise.race([new Promise<void>(resolve => { if (child.exitCode !== null || child.signalCode !== null) { resolve(); } else { child.once('close', () => resolve()); } }), delay(5000)]);
-      if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); }
+      try { await this.adb(['emu', 'kill'], undefined, 5000); } catch { await this.killEmulator(child); }
+      await this.waitForExit(child, 5000);
+      if (child.exitCode === null && child.signalCode === null) {
+        await this.killEmulator(child);
+        await this.waitForExit(child, 5000);
+      }
+      if (child.exitCode === null && child.signalCode === null) { throw new Error('无法结束旧的 Android 进程，请关闭预览后重试。'); }
     }
     if (this.serverPort) { await run(this.runtime.adb, ['-P', String(this.serverPort), 'kill-server'], { env: this.env, timeout: 5000 }).catch(error => this.log(String(error))); }
     this.process = undefined;
     this.booted = false;
+    this.serverPort = 0;
+    this.serial = '';
     // Remove stale locks only after our emulator has exited.
     if (this.releaseLock && (!child || child.exitCode !== null || child.signalCode !== null)) {
       const avd = path.join(this.runtime.avdHome, `${this.runtime.avd}.avd`);
       for (const name of await fs.readdir(avd).catch(() => [])) { if (name.endsWith('.lock')) { await fs.rm(path.join(avd, name), { recursive: true, force: true }); } }
     }
-    await this.releaseLock?.(); this.releaseLock = undefined;
+  }
+  private async killEmulator(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) { return; }
+    if (process.platform === 'win32' && child.pid) {
+      const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      await run(taskkill, ['/PID', String(child.pid), '/T', '/F'], { timeout: 5000 }).catch(error => this.log(message(error)));
+    } else { child.kill('SIGKILL'); }
+  }
+  private waitForExit(child: ChildProcess, timeout: number): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) { return Promise.resolve(); }
+    return new Promise(resolve => {
+      const finish = () => { clearTimeout(timer); child.removeListener('close', finish); resolve(); };
+      const timer = setTimeout(finish, timeout);
+      child.once('close', finish);
+    });
   }
   private adb(args: string[], signal?: AbortSignal, timeout?: number): Promise<Buffer> {
     return run(this.runtime.adb, ['-P', String(this.serverPort), '-s', this.serial, ...args], { signal, timeout, env: this.env });

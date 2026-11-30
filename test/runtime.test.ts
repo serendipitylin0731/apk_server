@@ -19,12 +19,16 @@ test('repository selects stable packages and the right CPU / OS archive', () => 
   const body = Buffer.from('x');
   const xml = repositoryXml([
     packageXml('emulator', 'emulator-linux_x64.zip', body).replace('<archive>', '<archive><host-os>linux</host-os>'),
+    packageXml('emulator', 'emulator-windows_x64.zip', body).replace('<archive>', '<archive><host-os>windows</host-os>'),
     packageXml('emulator', 'emulator-darwin_aarch64.zip', body).replace('<archive>', '<archive><host-os>macosx</host-os>'),
     packageXml('emulator', 'preview.zip', body, '<revision><preview>1</preview></revision>')
   ]);
   const linux = parseRepository(xml, 'https://dl.google.com/android/repository/repository2-3.xml', 'linux', 'x64');
   assert.equal(linux.length, 1); assert.ok(linux[0].url.endsWith('linux_x64.zip'));
   const mac = parseRepository(xml, 'https://dl.google.com/android/repository/repository2-3.xml', 'darwin', 'arm64'); assert.equal(mac.length, 1); assert.ok(mac[0].url.includes('aarch64'));
+  const windows = parseRepository(xml, 'https://dl.google.com/android/repository/repository2-3.xml', 'win32', 'x64');
+  assert.equal(windows.length, 1); assert.ok(windows[0].url.endsWith('emulator-windows_x64.zip'));
+  assert.deepEqual(host('win32', 'x64'), { os: 'windows', abi: 'x86_64', arm: false });
   assert.throws(() => host('linux', 'arm64'), /暂不支持/);
   assert.throws(() => parseRepository('<!DOCTYPE x><sdk/>', 'https://dl.google.com/'), /外部实体/);
   assert.throws(() => selectPackages([], [], 35, 'x86_64'), /没有完整/);
@@ -57,11 +61,17 @@ test('automatic provisioning downloads, verifies, extracts and creates AVD witho
     assert.equal(consents, 2); assert.equal(calls.length, 12);
   });
 });
-test('ZIP extraction preserves executable bits and safe symlinks; traversal is rejected', async t => {
+test('ZIP extraction preserves supported file metadata and rejects unsafe paths', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-zip-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const archive = path.join(root, 'runtime.zip'); await fs.writeFile(archive, zip({ 'bin/tool': 'executable', 'bin/alias': 'tool' }, { 'bin/tool': 0o100755, 'bin/alias': 0o120777 }));
+  const files: Record<string, string> = { 'bin/tool': 'executable' };
+  if (process.platform !== 'win32') { files['bin/alias'] = 'tool'; }
+  const archive = path.join(root, 'runtime.zip'); await fs.writeFile(archive, zip(files, { 'bin/tool': 0o100755, 'bin/alias': 0o120777 }));
   const out = path.join(root, 'out'); await extractZip(archive, out);
-  assert.equal((await fs.stat(path.join(out, 'bin/tool'))).mode & 0o777, 0o755); assert.equal(await fs.readlink(path.join(out, 'bin/alias')), 'tool');
+  assert.equal(await fs.readFile(path.join(out, 'bin/tool'), 'utf8'), 'executable');
+  if (process.platform !== 'win32') {
+    assert.equal((await fs.stat(path.join(out, 'bin/tool'))).mode & 0o777, 0o755);
+    assert.equal(await fs.readlink(path.join(out, 'bin/alias')), 'tool');
+  }
   for (const name of ['../escape', '/absolute', 'a/../../escape', 'C:/Windows', 'a\\..\\escape']) { assert.throws(() => safeZipPath(out, name)); }
   const bad = path.join(root, 'bad.zip'); await fs.writeFile(bad, zip({ 'bin/alias': '../../escape' }, { 'bin/alias': 0o120777 }));
   await assert.rejects(extractZip(bad, path.join(root, 'bad')), /超出解压目录/);

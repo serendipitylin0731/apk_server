@@ -33,7 +33,7 @@
       $('error').hidden = !data.error; $('error').textContent = data.error ?? '';
       $('load').textContent = ready ? '重新安装并启动' : '加载预览';
       $('reload').hidden = !data.source; $('progress-area').hidden = !busy;
-      $('status').textContent = ready ? '● 正在运行' : busy ? '● 正在准备' : '○ 等待加载'; $('status').classList.toggle('ready', ready);
+      $('status').textContent = ready ? (data.executionMode === 'software' ? '● 软件兼容模式 · 较慢' : '● 硬件加速运行中') : busy ? '● 正在准备' : '○ 等待加载'; $('status').classList.toggle('ready', ready);
       for (const mode of ['phone', 'tablet']) $(mode).setAttribute('aria-pressed', String(data.mode === mode));
       $('device').className = data.mode; $('controls').hidden = !ready;
       if (!ready) { $('device').hidden = true; $('empty').hidden = false; }

@@ -2,7 +2,7 @@
   "name": "apk-preview",
   "displayName": "APK Preview",
   "description": "在 VS Code 中安装并交互预览 APK，自动准备 Android 运行环境，支持手机 / 平板与最近使用缓存。",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {
@@ -82,7 +82,7 @@
             "hardware"
           ],
           "default": "auto",
-          "description": "auto 自动检查硬件加速；缺少加速时使用较慢的纯软件模式。"
+          "description": "auto 自动检测硬件虚拟化；不可用或加速启动失败时尝试软件兼容模式，用户无需预先开启虚拟化。"
         },
         "apkPreview.bootTimeoutSeconds": {
           "type": "number",

@@ -177,7 +177,7 @@ class Preview implements vscode.Disposable {
   }
   private async state(): Promise<void> {
     await this.panel?.webview.postMessage({ type: 'state', source: this.source && { name: this.source.name, display: displaySource(this.source) },
-      busy: this.busy, ready: this.ready, error: this.error, app: this.app, mode: this.mode,
+      busy: this.busy, ready: this.ready, error: this.error, app: this.app, mode: this.mode, executionMode: this.session?.executionMode,
       history: this.history.map(entry => ({ id: entry.id, name: entry.source.name, bytes: entry.bytes, lastAccess: entry.lastAccess, current: entry.source.uri === this.source?.uri })) });
   }
   private pauseFrames(): void { this.generation++; clearTimeout(this.timer); this.timer = undefined; }

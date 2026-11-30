@@ -1,0 +1,115 @@
+import { test, mock, TestContext } from 'node:test';
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import childProcess from 'node:child_process';
+import net from 'node:net';
+import { AndroidSession, AndroidOptions, isAccelerationFailure } from '../src/android';
+
+interface Scenario { probeCode?: number; hardwareFailure?: string; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean }
+async function fixture(t: TestContext, scenario: Scenario, acceleration: AndroidOptions['acceleration'] = 'auto') {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-acceleration-'));
+  const avdHome = path.join(root, 'avd'); await fs.mkdir(path.join(avdHome, 'preview.avd'), { recursive: true });
+  const controller = new AbortController();
+  class Child extends EventEmitter {
+    pid = 12345;
+    stdout = new PassThrough(); stderr = new PassThrough(); exitCode: number | null = null; signalCode: NodeJS.Signals | null = null;
+    finish(code = 0) { this.exitCode = code; this.emit('close', code); }
+    kill() { this.finish(); return true; }
+  }
+  const calls: string[][] = [];
+  const launches: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
+  let emulator: Child | undefined;
+  const spawned = mock.method(childProcess, 'spawn', ((file: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+    const child = new Child(); calls.push([file, ...args]);
+    queueMicrotask(() => {
+      if (file.toLowerCase().endsWith('taskkill.exe')) { emulator?.finish(); }
+      else if (file === 'fixture-aapt2.exe') { child.stdout.write("package: name='com.example.app' versionName='1'\nlaunchable-activity: name='com.example.app.Main'\n"); }
+      else if (file === 'fixture-emulator.exe') {
+        if (args.includes('-accel-check')) {
+          if (scenario.abortProbe) { controller.abort(); return; }
+          child.stdout.write(`accel:\n${scenario.probeCode ?? 0}\nWindows Hypervisor Platform check\naccel\n`);
+        } else {
+          launches.push({ args: [...args], env: { ...options.env } }); emulator = child;
+          if (args.at(-1) === 'on' && scenario.hardwareFailure) { child.stderr.write(scenario.hardwareFailure); child.finish(1); }
+          return;
+        }
+      } else if (file === 'fixture-adb.exe') {
+        if (args.includes('getprop')) {
+          if (emulator?.exitCode !== null) { child.stderr.write('device offline'); child.finish(1); return; }
+          child.stdout.write('1\n');
+        } else if (args.includes('install')) { child.stdout.write('Success\n'); }
+        else if (args.includes('am')) { child.stdout.write('Status: ok\n'); }
+        else if (args.includes('emu')) {
+          if (scenario.consoleKillFails) { child.stderr.write('device offline'); child.finish(1); return; }
+          emulator?.finish();
+        }
+        else if (args.includes('kill-server') && scenario.abortCleanup) { controller.abort(); }
+      }
+      child.finish();
+    });
+    return child;
+  }) as unknown as typeof childProcess.spawn);
+  let nextPort = 45000;
+  const ports = mock.method(net, 'createServer', (() => {
+    const server = new EventEmitter() as EventEmitter & { listen: (port: number, host: string, callback: () => void) => void; address: () => { port: number }; close: (callback: () => void) => void };
+    let port = 0;
+    server.listen = (value, _host, callback) => { port = value || nextPort++; callback(); };
+    server.address = () => ({ port }); server.close = callback => callback(); return server;
+  }) as unknown as typeof net.createServer);
+  const session = new AndroidSession({ sdk: root, adb: 'fixture-adb.exe', emulator: 'fixture-emulator.exe', aapt2: 'fixture-aapt2.exe', image: root,
+    avd: 'preview', avdHome, androidHome: root, api: 35, abi: 'x86_64' }, { acceleration, bootTimeoutSeconds: 60 }, () => undefined);
+  t.after(async () => {
+    try { await session.stop(); }
+    finally { spawned.mock.restore(); ports.mock.restore(); await fs.rm(root, { recursive: true, force: true }); }
+  });
+  const messages: string[] = [];
+  return { session, launches, calls, messages, start: () => session.start('app.apk', 'phone', text => messages.push(text), controller.signal) };
+}
+test('auto uses software when a Windows probe reports unavailable despite exiting successfully', async t => {
+  const f = await fixture(t, { probeCode: 12 }); await f.start();
+  assert.equal(f.session.executionMode, 'software'); assert.equal(f.launches.length, 1);
+  assert.equal(f.launches[0].args.at(-1), 'off'); assert.equal(f.launches[0].env.ANDROID_I_WANT_MY_TCG, 'yes');
+});
+test('auto retries a failed Windows hypervisor startup in software after cleaning its ADB server', async t => {
+  const f = await fixture(t, { hardwareFailure: 'WHPX: failed to initialize hypervisor partition\n' }); await f.start();
+  assert.equal(f.session.executionMode, 'software'); assert.equal(f.launches.length, 2);
+  assert.equal(f.launches[0].args.at(-1), 'on'); assert.equal(f.launches[0].env.ANDROID_I_WANT_MY_TCG, undefined);
+  assert.equal(f.launches[1].args.at(-1), 'off'); assert.equal(f.launches[1].env.ANDROID_I_WANT_MY_TCG, 'yes');
+  const cleanup = f.calls.findIndex(args => args.includes('kill-server'));
+  const secondStart = f.calls.map(args => args[0] === 'fixture-emulator.exe' && !args.includes('-accel-check')).lastIndexOf(true);
+  assert.ok(cleanup >= 0 && cleanup < secondStart);
+  assert.ok(f.messages.some(text => text.includes('自动切换软件兼容模式')));
+  await f.session.stop(); assert.equal(f.calls.filter(args => args.includes('kill-server')).length, 2);
+});
+test('forced hardware mode preserves a hypervisor failure instead of silently changing mode', async t => {
+  const f = await fixture(t, { hardwareFailure: 'WHPX: failed to initialize hypervisor\n' }, 'hardware');
+  await assert.rejects(f.start(), /WHPX/); assert.equal(f.launches.length, 1); assert.equal(f.launches[0].args.at(-1), 'on');
+});
+test('explicit software mode works without probing or enabling an OS hypervisor', async t => {
+  const f = await fixture(t, {}, 'software'); await f.start();
+  assert.ok(!f.calls.some(args => args.includes('-accel-check'))); assert.equal(f.session.executionMode, 'software');
+});
+test('cancelling an acceleration probe never starts an emulator', async t => {
+  const f = await fixture(t, { abortProbe: true }); await assert.rejects(f.start(), { name: 'AbortError' }); assert.equal(f.launches.length, 0);
+});
+test('cancelling cleanup of a failed hardware attempt prevents the software retry', async t => {
+  const f = await fixture(t, { hardwareFailure: 'WHPX: failed to initialize hypervisor\n', abortCleanup: true });
+  await assert.rejects(f.start(), { name: 'AbortError' }); assert.equal(f.launches.length, 1);
+});
+test('unrelated startup errors do not trigger a misleading CPU fallback', async t => {
+  const f = await fixture(t, { hardwareFailure: 'Could not load Qt platform plugin windows\n' });
+  await assert.rejects(f.start(), /Qt/); assert.equal(f.launches.length, 1);
+  assert.equal(isAccelerationFailure('ERROR: Could not load the GPU driver'), false);
+});
+test('unreachable emulator console still cleans up only the owned process tree', async t => {
+  const f = await fixture(t, { consoleKillFails: true }, 'software'); await f.start(); await f.session.stop();
+  const forced = f.calls.filter(args => args[0].toLowerCase().endsWith('taskkill.exe'));
+  if (process.platform === 'win32') {
+    assert.equal(forced.length, 1); assert.deepEqual(forced[0].slice(1), ['/PID', '12345', '/T', '/F']);
+  } else { assert.equal(forced.length, 0); }
+  assert.equal(f.session.executionMode, undefined);
+});
