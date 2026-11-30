@@ -82,7 +82,7 @@
             "hardware"
           ],
           "default": "auto",
-          "description": "auto 自动检测硬件虚拟化；不可用或加速启动失败时尝试软件兼容模式，用户无需预先开启虚拟化。"
+          "description": "auto 自动检测系统加速；不可用或加速启动失败时尝试软件模式（实验性，部分 Windows 主机无法运行）。"
         },
         "apkPreview.bootTimeoutSeconds": {
           "type": "number",

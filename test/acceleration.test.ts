@@ -9,7 +9,7 @@ import childProcess from 'node:child_process';
 import net from 'node:net';
 import { AndroidSession, AndroidOptions, isAccelerationFailure } from '../src/android';
 
-interface Scenario { probeCode?: number; hardwareFailure?: string; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean }
+interface Scenario { probeCode?: number; hardwareFailure?: string; softwareFailure?: number; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean }
 async function fixture(t: TestContext, scenario: Scenario, acceleration: AndroidOptions['acceleration'] = 'auto') {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-acceleration-'));
   const avdHome = path.join(root, 'avd'); await fs.mkdir(path.join(avdHome, 'preview.avd'), { recursive: true });
@@ -35,6 +35,7 @@ async function fixture(t: TestContext, scenario: Scenario, acceleration: Android
         } else {
           launches.push({ args: [...args], env: { ...options.env } }); emulator = child;
           if (args.at(-1) === 'on' && scenario.hardwareFailure) { child.stderr.write(scenario.hardwareFailure); child.finish(1); }
+          if (args.at(-1) === 'off' && scenario.softwareFailure) { child.finish(scenario.softwareFailure); }
           return;
         }
       } else if (file === 'fixture-adb.exe') {
@@ -92,6 +93,15 @@ test('forced hardware mode preserves a hypervisor failure instead of silently ch
 test('explicit software mode works without probing or enabling an OS hypervisor', async t => {
   const f = await fixture(t, {}, 'software'); await f.start();
   assert.ok(!f.calls.some(args => args.includes('-accel-check'))); assert.equal(f.session.executionMode, 'software');
+});
+test('an unsupported software runtime reports its native crash instead of retrying forever', async t => {
+  const f = await fixture(t, { softwareFailure: 3221225477 }, 'software');
+  await assert.rejects(f.start(), error => {
+    assert.match((error as Error).message, /软件兼容模式未能启动/);
+    assert.match((error as Error).message, process.platform === 'win32' ? /0xC0000005/ : /3221225477/);
+    return true;
+  });
+  assert.equal(f.launches.length, 1);
 });
 test('cancelling an acceleration probe never starts an emulator', async t => {
   const f = await fixture(t, { abortProbe: true }); await assert.rejects(f.start(), { name: 'AbortError' }); assert.equal(f.launches.length, 0);

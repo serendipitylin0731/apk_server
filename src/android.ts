@@ -89,7 +89,8 @@ export class AndroidSession {
     const port = await this.emulatorPort(); this.serial = `emulator-${port}`;
     this.env.ANDROID_ADB_SERVER_PORT = String(this.serverPort);
     this.env.ADB_SERVER_SOCKET = `tcp:localhost:${this.serverPort}`;
-    const args = ['-avd', this.runtime.avd, '-port', String(port), '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-gpu', 'swiftshader', '-accel', software ? 'off' : 'on'];
+    // This unattended runtime must not wait for the SDK's metrics consent UI.
+    const args = ['-avd', this.runtime.avd, '-port', String(port), '-no-window', '-no-metrics', '-no-audio', '-no-boot-anim', '-no-snapshot', '-gpu', 'swiftshader', '-accel', software ? 'off' : 'on'];
     if (software) { this.env.ANDROID_I_WANT_MY_TCG = 'yes'; }
     else { delete this.env.ANDROID_I_WANT_MY_TCG; }
     this.log(`启动 Android ${this.runtime.api} (${this.runtime.abi}), ${software ? '纯软件模式' : '硬件加速'}，设备 ${this.serial}`);
@@ -105,7 +106,12 @@ export class AndroidSession {
     while (true) {
       aborted(signal);
       if (spawnError) { throw spawnError; }
-      if (this.process.exitCode !== null || this.process.signalCode !== null) { throw new Error(`Android 启动失败。${this.diagnostics}`); }
+      if (this.process.exitCode !== null || this.process.signalCode !== null) {
+        const code = this.process.exitCode;
+        const exit = code === null ? this.process.signalCode : process.platform === 'win32' ? `0x${(code >>> 0).toString(16).toUpperCase()}` : String(code);
+        const detail = software ? '当前主机的 Android 软件兼容模式未能启动。可重试 auto 使用已有的系统加速；软件模式是上游实验能力，部分主机不支持。' : '';
+        throw new Error(`Android 启动失败（退出状态 ${exit}）。${detail}${this.diagnostics}`);
+      }
       if (!software && isAccelerationFailure(this.diagnostics)) { throw new Error(`硬件加速无法启动。${this.diagnostics}`); }
       if (Date.now() - start > this.options.bootTimeoutSeconds * 1000) { throw new Error(`Android 启动超时。纯软件模式较慢，可增加 bootTimeoutSeconds 或启用系统虚拟化。${this.diagnostics}`); }
       try {
