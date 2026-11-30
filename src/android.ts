@@ -100,8 +100,23 @@ export class AndroidSession {
     }
     if (!/Success/.test(installed)) { throw new Error(`APK 安装失败：${installed}`); }
     progress('正在启动应用');
-    const launched = (await this.adb(['shell', 'am', 'start', '-W', '-n', `${info.packageName}/${info.activity}`], signal)).toString();
-    if (/Error:|Exception|Status:\s*(?!ok\b)\w+/i.test(launched)) { throw new Error(`应用启动失败：${launched}`); }
+    const launched = (await this.adb(['shell', 'am', 'start', '-W', '-n', `${info.packageName}/${info.activity}`], signal, 120_000)).toString();
+    const status = /^Status:\s*(\S+)/im.exec(launched)?.[1].toLowerCase();
+    if (/Error:|Exception/i.test(launched) || (status && status !== 'ok' && status !== 'timeout')) { throw new Error(`应用启动失败：${launched}`); }
+    if (status === 'timeout') {
+      // ActivityManager's own short wait can expire while a software-emulated
+      // app is still starting. Confirm its window before declaring failure.
+      const started = Date.now();
+      while (Date.now() - started < 180_000) {
+        aborted(signal);
+        progress(`等待应用窗口进入前台 · ${Math.floor((Date.now() - started) / 1000)} 秒`);
+        const windows = (await this.adb(['shell', 'dumpsys', 'window', 'windows'], signal)).toString();
+        const focus = windows.split('\n').find(line => line.includes('mCurrentFocus='));
+        if (focus?.includes(`${info.packageName}/`)) { return info; }
+        await delay(1500, signal);
+      }
+      throw new Error(`应用窗口长时间未进入前台：${info.packageName}。请检查应用崩溃日志或尝试硬件加速。`);
+    }
     return info;
   }
   async setMode(mode: Mode, signal?: AbortSignal): Promise<void> {

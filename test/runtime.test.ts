@@ -100,7 +100,7 @@ test('Android session boots in software mode, installs, switches versions and ha
     finish(code = 0) { this.exitCode = code; this.emit('close', code); }
     kill() { this.finish(); return true; }
   }
-  let emulator: Child | undefined; let launches = 0; let installs = 0; let forcedDowngrade = false;
+  let emulator: Child | undefined; let launches = 0; let installs = 0; let forcedDowngrade = false; let activityStarts = 0;
   const commands: string[][] = [];
   const png = Buffer.alloc(24); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png); png.writeUInt32BE(720, 16); png.writeUInt32BE(1280, 20);
   const spawned = mock.method(childProcess, 'spawn', ((file: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
@@ -118,7 +118,8 @@ test('Android session boots in software mode, installs, switches versions and ha
           child.stdout.write('Success\n');
         } else if (args.includes('uninstall')) child.stdout.write('Success\n');
         else if (args.includes('screencap')) child.stdout.write(png);
-        else if (args.includes('am')) child.stdout.write('Status: ok\n');
+        else if (args.includes('am')) child.stdout.write(++activityStarts === 1 ? 'Status: timeout\n' : 'Status: ok\n');
+        else if (args.includes('dumpsys')) child.stdout.write('mCurrentFocus=Window{123 u0 com.example.app/com.example.app.Main}\n');
         else if (args.includes('emu')) emulator?.finish();
       }
       child.finish();
@@ -140,6 +141,8 @@ test('Android session boots in software mode, installs, switches versions and ha
   await session.input({ type: 'text', text: "$(id)'" }, { width: 720, height: 1280 });
   await session.start('v2.apk', 'tablet', text => messages.push(text), signal);
   assert.equal(launches, 1); assert.equal(installs, 3); assert.ok(messages.some(text => text.includes('重置')));
+  assert.ok(messages.some(text => text.includes('等待应用窗口')), 'a slow launch must wait for the app window instead of failing immediately');
+  assert.ok(commands.some(args => args.includes('dumpsys') && args.includes('window')));
   assert.ok(commands.some(args => args.includes('density') && args.includes('240')));
   assert.ok(commands.some(args => args.includes(shellQuote("$(id)'"))));
   assert.ok(commands.filter(args => args.includes('fixture-adb')).every(args => args[1] === '-P'));
