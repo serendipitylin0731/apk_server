@@ -4,7 +4,7 @@
 
 ## 安装与使用
 
-1. 在 VS Code **1.140 或更高版本**的扩展面板菜单中选择 **从 VSIX 安装…**，安装 [`release/`](release/) 中的安装包。
+1. 从 [GitHub Release](https://github.com/serendipitylin0731/apk_server/releases/latest) 下载 `.vsix` 安装包，在 VS Code **1.140 或更高版本**的扩展面板菜单中选择 **从 VSIX 安装…** 进行安装。
 2. 打开一个工作区文件夹，点击资源管理器中的 `.apk` 文件，进入 **APK 安装预览**。也可以右键 APK，选择 **APK Preview: 选择 APK 预览**。
 3. 点击 **加载预览**。本地文件会流式复制到工作区根目录的 `.apk_server/cache/`；URL 来源会下载到这里。页面和 VS Code 通知均显示进度，可以取消。
 4. 首次使用会显示 Google 官方运行环境的下载体积和许可。阅读并同意后，插件自动下载、校验、解压并创建 Android 虚拟设备，随后安装并启动 APK。
@@ -80,7 +80,7 @@ CI 在 Windows 与 Linux 上执行检查、测试和打包；发布工作流先�
 
 ## 版本与 GitHub Release
 
-仓库：[serendipitylin0731/apk_server](https://github.com/serendipitylin0731/apk_server)。安装包放在项目根目录的 `release/`，格式为 `apk-preview-<版本>.vsix`，附带 SHA-256 文件。
+仓库：[serendipitylin0731/apk_server](https://github.com/serendipitylin0731/apk_server)。安装包和 SHA-256 校验文件只保存在 [GitHub Release](https://github.com/serendipitylin0731/apk_server/releases)，格式为 `apk-preview-<版本>.vsix`。项目根目录的 `release/` 仅用于本地打包，整个目录被 Git 忽略，不纳入源码版本管理。
 
 首版为 `0.1.0`。之后根据更新规模选择：
 
@@ -90,19 +90,20 @@ CI 在 Windows 与 Linux 上执行检查、测试和打包；发布工作流先�
 | 新增兼容功能 | `npm run release:version -- minor` | `0.1.0 → 0.2.0` |
 | 破坏兼容或重大重构 | `npm run release:version -- major` | `0.1.0 → 1.0.0` |
 
-先将更新内容写入 `CHANGELOG.md` 的 `[Unreleased]` 下，再运行相应命令。脚本会同步 `package.json`、锁文件及发布记录。测试和打包通过后提交源码与 `release/` 中的安装包，再推送版本标签：
+先将更新内容写入 `CHANGELOG.md` 的 `[Unreleased]` 下，再运行相应命令。脚本会同步 `package.json`、锁文件及发布记录。测试和打包通过后提交源码，再推送版本标签；本地安装包不会被提交：
 
 ```bash
 npm run check
 npm test
 npm run package
+RELEASE_VERSION=$(node -p "require('./package.json').version")
 git add .
-git commit -m "Release 0.1.0"
-git tag v0.1.0
+git commit -m "Release ${RELEASE_VERSION}"
+git tag "v${RELEASE_VERSION}"
 git push origin main
-git push origin v0.1.0
+git push origin "v${RELEASE_VERSION}"
 ```
 
-`.github/workflows/release.yml` 将验证版本、测试、重新打包并将 VSIX 和 SHA-256 上传到对应 GitHub Release；使用 GitHub Actions 自带的 `GITHUB_TOKEN`，不需要额外保存发布密钥。GitHub Actions 必须在仓库中启用。当前开发环境能否直接推送和发布取决于其 GitHub 网络连接及仓库写权限。
+`.github/workflows/release.yml` 将验证版本、测试，直接从标签源码打包并将本次生成的 VSIX 和 SHA-256 上传到对应 GitHub Release；不从 Git 仓库读取安装包。普通 CI 只验证构建，不上传安装包附件。发布使用 GitHub Actions 自带的 `GITHUB_TOKEN`，不需要额外保存发布密钥。GitHub Actions 必须在仓库中启用。当前开发环境能否直接推送和发布取决于其 GitHub 网络连接及仓库写权限。
 
 官方实现依据：[VS Code Custom Editor API](https://code.visualstudio.com/api/extension-guides/custom-editors)、[ADB](https://developer.android.com/tools/adb)、[Android Emulator 命令行](https://developer.android.com/studio/run/emulator-commandline)、[Android 虚拟化与图形加速](https://developer.android.com/studio/run/emulator-acceleration)。

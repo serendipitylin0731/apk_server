@@ -3,6 +3,7 @@ dist/
 .test-out/
 .apk_server/
 *.vsix
-!release/*.vsix
+*.vsix.sha256
+/release/
 *.bundle
 *.log

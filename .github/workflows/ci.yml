@@ -22,9 +22,3 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm run package
-      - uses: actions/upload-artifact@v4
-        with:
-          name: apk-preview-${{ matrix.os }}
-          path: |
-            release/*.vsix
-            release/*.sha256

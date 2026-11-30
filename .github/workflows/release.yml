@@ -38,13 +38,12 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm run package
-      - name: Verify and use the versioned installer
+      - name: Verify the freshly built installer
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           PACKAGE_VERSION="${RELEASE_TAG#v}"
           VSIX="release/apk-preview-${PACKAGE_VERSION}.vsix"
-          git restore --source=HEAD -- "$VSIX" "${VSIX}.sha256"
           node scripts/verify-package.cjs "$VSIX"
           (cd release && sha256sum --check "apk-preview-${PACKAGE_VERSION}.vsix.sha256")
       - run: node scripts/release-notes.cjs > /tmp/apk-preview-release-notes.md
