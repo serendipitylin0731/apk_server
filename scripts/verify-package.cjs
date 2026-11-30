@@ -15,6 +15,10 @@ async function verify(file) {
     }
     const packaged = JSON.parse(await fs.readFile(path.join(base, 'package.json'), 'utf8'));
     if (packaged.version !== require('../package.json').version) throw new Error('安装包版本与源代码版本不一致。');
+    if (packaged.icon !== 'media/icon.png') throw new Error('扩展清单缺少插件图标。');
+    const icon = await fs.readFile(path.join(base, packaged.icon));
+    if (icon.length < 33 || !icon.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) || icon.toString('ascii', 12, 16) !== 'IHDR') throw new Error('插件图标不是有效的 PNG。');
+    if (icon.readUInt32BE(16) < 128 || icon.readUInt32BE(16) !== icon.readUInt32BE(20)) throw new Error('插件图标必须为至少 128 像素的正方形。');
     const entry = path.join(base, 'dist', 'extension.js');
     const standalone = createRequire(entry);
     for (const name of ['yauzl', '@xmldom/xmldom']) {
@@ -23,10 +27,14 @@ async function verify(file) {
       standalone(name);
     }
     for (const name of ['./cache', './provision', './android']) standalone(name);
+    const { DOMParser } = standalone('@xmldom/xmldom');
+    const manifest = new DOMParser().parseFromString(await fs.readFile(path.join(directory, 'extension.vsixmanifest'), 'utf8'), 'application/xml');
+    const iconPath = `extension/${packaged.icon}`;
+    if (manifest.getElementsByTagName('Icon')[0]?.textContent !== iconPath || !Array.from(manifest.getElementsByTagName('Asset')).some(asset => asset.getAttribute('Type') === 'Microsoft.VisualStudio.Services.Icons.Default' && asset.getAttribute('Path') === iconPath)) throw new Error('VSIX 未声明插件显示图标。');
     const guard = standalone('./linux-guard');
     const library = await fs.readFile(path.join(base, 'native/linux-x64/libapk-preview-nodump.so'));
     if (createHash('sha256').update(library).digest('hex') !== guard.linuxGuardSha256) throw new Error('Linux 运行保护文件校验失败。');
-    console.log('VSIX 校验通过：入口、页面资源、发布文档及独立运行依赖齐全。');
+    console.log('VSIX 校验通过：插件图标、入口、页面资源、发布文档及独立运行依赖齐全。');
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 }
 module.exports = { verify };

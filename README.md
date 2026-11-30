@@ -1,5 +1,7 @@
 # APK Preview
 
+<img src="media/icon.png" alt="APK Preview 插件图标" width="96" height="96">
+
 在 VS Code 中加载、安装并交互预览 APK。首次使用自动下载独立 Android 运行环境，无需提前安装 Android Studio、Java、SDK、真机或云服务。
 
 ## 安装与使用
