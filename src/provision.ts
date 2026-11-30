@@ -1,4 +1,5 @@
 import * as fs from 'node:fs/promises';
+import { constants } from 'node:fs';
 import * as path from 'node:path';
 import { atomicJson, hash, locked, readUrl, transfer } from './io';
 import { Archive, host, parseRepository, selectPackages } from './repository';
@@ -7,19 +8,39 @@ import { aborted, cancelled, Progress } from './types';
 
 export interface RuntimePaths { sdk: string; adb: string; emulator: string; aapt2: string; image: string; avd: string; avdHome: string; androidHome: string; api: number; abi: string }
 export type Consent = (packages: Archive[], total: number) => Promise<boolean>;
+export async function defaultRuntimeRoot(storage: string): Promise<string> {
+  const directory = path.join(storage, 'runtime');
+  if (process.platform === 'win32' && /^c:[\\/]/i.test(directory)) {
+    const portable = 'E:\\apk_server';
+    const available = await fs.stat(portable).then(stat => stat.isDirectory(), error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return false; }
+      throw error;
+    });
+    if (available) { return path.join(portable, 'runtime'); }
+  }
+  return directory;
+}
 export class Provisioner {
-  constructor(private readonly root: string, private readonly consent: Consent) {}
+  private readonly runtimeRoot: string;
+  constructor(private readonly root: string, private readonly consent: Consent, runtimeRoot?: string) {
+    this.runtimeRoot = runtimeRoot ?? path.join(root, '.apk_server', 'runtime');
+  }
   async ensure(api: number, progress: Progress, signal?: AbortSignal): Promise<RuntimePaths> {
     const target = host();
-    const directory = path.join(this.root, '.apk_server', 'runtime', `${process.platform}-${process.arch}-api${api}`);
+    const name = `${process.platform}-${process.arch}-api${api}`;
+    const directory = path.join(this.runtimeRoot, name);
     return locked(`${directory}.lock`, signal, async () => {
       const marker = path.join(directory, 'ready.json');
-      try {
-        const saved = JSON.parse(await fs.readFile(marker, 'utf8')) as RuntimePaths;
-        // Recompute paths so a copied workspace never executes an old absolute path.
-        const paths = this.paths(directory, api, target.abi, path.basename(path.dirname(saved.aapt2)));
-        if ((await Promise.all([paths.adb, paths.emulator, paths.aapt2, path.join(paths.image, 'system.img')].map(file => this.isFile(file)))).every(Boolean)) { await this.createAvd(paths); return paths; }
-      } catch { /* interrupted setup: safely rebuild this owned runtime */ }
+      const cached = await this.cached(directory, api, target.abi);
+      if (cached) {
+        progress('正在复用已安装的 Android 运行环境（无需下载）');
+        await this.createAvd(cached); return cached;
+      }
+      const legacy = path.join(this.root, '.apk_server', 'runtime', name);
+      if (path.resolve(legacy) !== path.resolve(directory)) {
+        const previous = await this.cached(legacy, api, target.abi);
+        if (previous) { return this.migrate(previous, directory, progress, signal); }
+      }
       progress('正在读取 Android 官方运行环境信息');
       const repoUrl = 'https://dl.google.com/android/repository/repository2-3.xml';
       const imageUrl = 'https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml';
@@ -28,9 +49,9 @@ export class Provisioner {
       const total = packages.reduce((n, p) => n + p.size, 0);
       if (!await this.consent(packages, total)) { throw cancelled(); }
       aborted(signal);
-      const space = await fs.statfs(this.root);
+      const space = await fs.statfs(this.runtimeRoot);
       const required = Math.max(total * 4, 10 * 1024 ** 3);
-      if (space.bavail * space.bsize < required) { throw new Error(`工作区磁盘空间不足，请至少预留 ${Math.ceil(required / 1024 ** 3)} GiB。`); }
+      if (space.bavail * space.bsize < required) { throw new Error(`运行环境所在磁盘空间不足，请至少预留 ${Math.ceil(required / 1024 ** 3)} GiB。`); }
       const staging = `${directory}.installing`;
       await fs.rm(staging, { recursive: true, force: true });
       await fs.mkdir(staging, { recursive: true });
@@ -57,12 +78,64 @@ export class Provisioner {
         await fs.rm(directory, { recursive: true, force: true });
         await fs.rename(staging, directory);
         const paths = this.paths(directory, api, target.abi, buildVersion);
-        await this.createAvd(paths);
         await fs.writeFile(path.join(directory, 'LICENSES.txt'), packages.map(p => `${p.name}\n${p.license}`).join('\n\n'));
         await atomicJson(marker, paths);
+        await this.createAvd(paths);
         progress('Android 运行环境已就绪'); return paths;
       } finally { await fs.rm(staging, { recursive: true, force: true }); }
     });
+  }
+  private async cached(directory: string, api: number, abi: string): Promise<RuntimePaths | undefined> {
+    const marker = path.join(directory, 'ready.json');
+    let saved: RuntimePaths | undefined;
+    try { saved = JSON.parse(await fs.readFile(marker, 'utf8')) as RuntimePaths; }
+    catch (error) {
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; }
+    }
+    // Recompute paths so moved or copied runtimes never execute old absolute paths.
+    if (saved && typeof saved.aapt2 === 'string') {
+      const paths = this.paths(directory, api, abi, path.basename(path.dirname(saved.aapt2)));
+      return await this.complete(paths) ? paths : undefined;
+    }
+    // A lost completion record does not mean the already installed SDK is lost.
+    let builds: string[];
+    try { builds = (await fs.readdir(path.join(directory, 'sdk', 'build-tools'), { withFileTypes: true })).filter(entry => entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name)).map(entry => entry.name); }
+    catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) { return undefined; }
+      throw error;
+    }
+    builds.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+    for (const build of builds) {
+      const paths = this.paths(directory, api, abi, build);
+      if (await this.complete(paths)) { await atomicJson(marker, paths); return paths; }
+    }
+    return undefined;
+  }
+  private async complete(paths: RuntimePaths): Promise<boolean> {
+    return (await Promise.all([paths.adb, paths.emulator, paths.aapt2, path.join(paths.image, 'system.img')].map(file => this.isFile(file)))).every(Boolean);
+  }
+  private async migrate(previous: RuntimePaths, directory: string, progress: Progress, signal?: AbortSignal): Promise<RuntimePaths> {
+    progress('正在将已下载的 Android 环境复制到共享目录（无需联网）');
+    const staging = `${directory}.installing`;
+    await fs.rm(staging, { recursive: true, force: true }); await fs.mkdir(staging, { recursive: true });
+    try {
+      // Keep the old SDK usable by older plugin versions and active sessions.
+      // Device data is not copied while it may be in use by another preview.
+      await fs.cp(previous.sdk, path.join(staging, 'sdk'), {
+        recursive: true, verbatimSymlinks: true, preserveTimestamps: true, mode: constants.COPYFILE_FICLONE,
+        filter: () => { aborted(signal); return true; }
+      });
+      await fs.copyFile(path.join(path.dirname(previous.sdk), 'LICENSES.txt'), path.join(staging, 'LICENSES.txt'))
+        .catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } });
+      aborted(signal);
+      const build = path.basename(path.dirname(previous.aapt2));
+      const staged = this.paths(staging, previous.api, previous.abi, build);
+      if (!await this.complete(staged)) { throw new Error('已有运行环境复制不完整，请重试；原文件已保留。'); }
+      await fs.rm(directory, { recursive: true, force: true }); await fs.rename(staging, directory);
+      const paths = this.paths(directory, previous.api, previous.abi, build);
+      await atomicJson(path.join(directory, 'ready.json'), paths);
+      await this.createAvd(paths); progress('共享 Android 运行环境已就绪'); return paths;
+    } finally { await fs.rm(staging, { recursive: true, force: true }); }
   }
   private exe(name: string): string { return process.platform === 'win32' ? `${name}.exe` : name; }
   private paths(directory: string, api: number, abi: string, build: string): RuntimePaths {
@@ -81,7 +154,10 @@ export class Provisioner {
     throw new Error(`官方压缩包缺少 ${file}，请重试。`);
   }
   private async isFile(file: string): Promise<boolean> {
-    return fs.stat(file).then(stat => stat.isFile(), () => false);
+    return fs.stat(file).then(stat => stat.isFile(), error => {
+      if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) { return false; }
+      throw error;
+    });
   }
   private async createAvd(runtime: RuntimePaths): Promise<void> {
     await createAvd(runtime);

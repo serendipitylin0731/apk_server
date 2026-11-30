@@ -56,6 +56,56 @@ test('automatic provisioning downloads, verifies, extracts and creates AVD witho
   assert.equal(await fs.readFile(runtime.emulator, 'utf8'), 'emulator');
   assert.match(await fs.readFile(path.join(runtime.avdHome, runtime.avd + '.avd/config.ini'), 'utf8'), /image.sysdir.1=/);
   const cached = await provision.ensure(35, () => undefined); assert.deepEqual(cached, runtime); assert.equal(consents, 1); assert.equal(calls.length, 6);
+  await t.test('missing or invalid installation records recover the complete SDK without network access', async () => {
+    const marker = path.join(path.dirname(runtime.sdk), 'ready.json');
+    await fs.rm(marker);
+    assert.deepEqual(await provision.ensure(35, () => undefined), runtime);
+    await fs.writeFile(marker, '{interrupted');
+    assert.deepEqual(await provision.ensure(35, () => undefined), runtime);
+    assert.equal(calls.length, 6); assert.equal(consents, 1);
+    assert.equal(JSON.parse(await fs.readFile(marker, 'utf8')).sdk, runtime.sdk);
+  });
+  await t.test('device initialization errors preserve the SDK and never trigger another download', async () => {
+    const config = path.join(runtime.avdHome, runtime.avd + '.avd/config.ini');
+    await fs.rm(config); await fs.mkdir(config);
+    await assert.rejects(provision.ensure(35, () => undefined), error => ['EISDIR', 'EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? ''));
+    assert.equal(calls.length, 6); assert.equal(consents, 1);
+    assert.equal(await fs.readFile(runtime.adb, 'utf8'), 'adb');
+    await fs.rm(config, { recursive: true }); await provision.ensure(35, () => undefined);
+    assert.equal(calls.length, 6);
+  });
+  await t.test('shared storage adopts the installed SDK and works offline across projects and new plugin instances', async () => {
+    const shared = path.join(root, 'plugin persistent storage', 'runtime');
+    const offlineConsent = async () => { throw new Error('A cached runtime must not request a download'); };
+    const messages: string[] = [];
+    const migrated = await new Provisioner(root, offlineConsent, shared).ensure(35, text => messages.push(text));
+    assert.ok(migrated.sdk.startsWith(shared + path.sep));
+    assert.notEqual(migrated.sdk, runtime.sdk);
+    assert.equal(await fs.readFile(migrated.adb, 'utf8'), 'adb');
+    assert.equal(await fs.readFile(runtime.adb, 'utf8'), 'adb', 'the previous SDK remains intact');
+    assert.ok(messages.some(text => text.includes('无需联网')));
+    const other = path.join(root, 'other workspace'); await fs.mkdir(other);
+    const loaded = await Promise.all([
+      new Provisioner(other, offlineConsent, shared).ensure(35, () => undefined),
+      new Provisioner(other, offlineConsent, shared).ensure(35, () => undefined)
+    ]);
+    for (const item of loaded) { assert.deepEqual(item, migrated); }
+    assert.equal(calls.length, 6); assert.equal(consents, 1);
+    await assert.rejects(fs.stat(path.join(other, '.apk_server')), { code: 'ENOENT' });
+    const ready = JSON.parse(await fs.readFile(path.join(shared, `${process.platform}-${process.arch}-api35/ready.json`), 'utf8'));
+    assert.equal(ready.sdk, migrated.sdk);
+    if (process.platform !== 'win32') {
+      await fs.symlink(path.basename(runtime.adb), path.join(path.dirname(runtime.adb), 'adb-link'));
+      const destination = path.join(root, 'second shared directory');
+      const copied = await new Provisioner(root, offlineConsent, destination).ensure(35, () => undefined);
+      assert.equal(await fs.readlink(path.join(path.dirname(copied.adb), 'adb-link')), path.basename(runtime.adb));
+    }
+    const controller = new AbortController(); const cancelledRoot = path.join(root, 'cancelled migration');
+    await assert.rejects(new Provisioner(root, offlineConsent, cancelledRoot).ensure(35, text => { if (text.includes('无需联网')) { controller.abort(); } }, controller.signal), { name: 'AbortError' });
+    await assert.rejects(fs.stat(path.join(cancelledRoot, `${process.platform}-${process.arch}-api35.installing`)), { code: 'ENOENT' });
+    assert.equal(await fs.readFile(runtime.adb, 'utf8'), 'adb');
+    assert.equal(calls.length, 6);
+  });
   await t.test('a directory at the cached executable path forces a clean rebuild', async () => {
     await fs.rm(runtime.emulator); await fs.mkdir(runtime.emulator);
     const rebuilt = await provision.ensure(35, () => undefined);

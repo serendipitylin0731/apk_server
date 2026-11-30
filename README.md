@@ -9,7 +9,7 @@
 1. 从 [GitHub Release](https://github.com/serendipitylin0731/apk_server/releases/latest) 下载 `.vsix` 安装包，在 VS Code **1.140 或更高版本**的扩展面板菜单中选择 **从 VSIX 安装…** 进行安装。
 2. 打开一个工作区文件夹，点击资源管理器中的 `.apk` 文件，进入 **APK 安装预览**。也可以右键 APK，选择 **APK Preview: 选择 APK 预览**。
 3. 点击 **加载预览**。本地文件会流式复制到工作区根目录的 `.apk_server/cache/`；URL 来源会下载到这里。页面和 VS Code 通知均显示进度，可以取消。
-4. 首次使用会显示 Google 官方运行环境的下载体积和许可。阅读并同意后，插件自动下载、校验、解压并创建 Android 虚拟设备，随后安装并启动 APK。
+4. 首次使用会显示 Google 官方运行环境的下载体积、保存位置和许可。阅读并同意后，插件自动准备一次运行环境，所有项目共用；已有旧工作区环境时优先复制 SDK，无需再次下载。随后创建 Android 虚拟设备、安装并启动 APK。
 5. 点击 **手机竖屏 / 平板横屏** 切换；在画面上点击、拖动滑动，使用下方返回、主屏、最近应用按键。文字框暂支持英文、数字及半角符号。
 6. 通过 **选择本地 APK**、**从 URL 下载** 或 **最近使用** 切换其他版本。最近列表点击后自动加载，缓存命中时跳过下载，并复用已启动的 Android 进程。**重新下载并加载** 可以更新内容发生变化的 URL。
 
@@ -17,13 +17,19 @@
 
 ## 运行环境
 
-所有运行时依赖均由插件从 `dl.google.com` 的 Android 官方仓库下载，不使用收费云服务，也不上传 APK。采用独立 AVD 和独立 ADB 服务端口，不安装到已有模拟器或手机。关闭预览页或停用插件时关闭它创建的 Android 进程；Linux 硬件模式默认先保存设备快照，供下次恢复。
+运行环境只需准备一次，默认位于 VS Code 插件全局持久目录中的 `runtime/`，所有工作区共享。重启 VS Code、切换项目、升级插件时会检查本地完整缓存并直接复用，不请求官方仓库；只有首次准备、新选 Android API 或缓存必要文件丢失时才需要下载。可通过 `apkPreview.runtimeDirectory` 指定其他磁盘的绝对目录，例如 Windows 的 `E:\apk_server\runtime`。
+
+Windows 未手动指定目录、且插件全局目录位于 C 盘时，如果已有 `E:\apk_server` 文件夹，会优先使用 `E:\apk_server\runtime`，避免将现有 E 盘环境复制到 C 盘。
+
+升级时优先将当前工作区旧 `.apk_server/runtime/` 中完整的 SDK 复制到共享目录，保留原文件。旧设备数据与快照不在使用中迁移，新共享设备第一次仍需开机和安装应用。设备初始化失败会保留已准备的 SDK，重试不会因此重新下载。
+
+所有需要下载的运行时依赖均来自 `dl.google.com` 的 Android 官方仓库，不使用收费云服务，也不上传 APK。采用插件独立的 AVD 和 ADB 服务端口，不安装到已有模拟器或手机。共享设备由跨进程锁保护，另一个窗口使用时会等待。关闭预览页或停用插件时关闭它创建的 Android 进程；Linux 硬件模式默认先保存设备快照，供下次恢复。
 
 Linux 原生工具使用插件自带的进程级禁转储保护，避免 WSL 将大型模拟器内存转储写入宿主 C 盘；临时目录也设置在运行环境内。保护库不需要用户安装编译器，不修改全局内核或 WSL 配置。WSL 和 Windows 的系统交换文件仍由系统设置管理。
 
 - 支持的目标平台：Windows 10 / 11 x64、Linux x64、macOS Intel 和 Apple Silicon。Windows 与 Linux 纳入自动回归和打包检查；macOS 尚未进行实机验收。
 - 默认 Android 15 / API 35、Google APIs 镜像；可以在设置中调整 API。API 过低或 CPU ABI 不匹配的 APK 会返回 Android 的实际安装错误。
-- 首次下载通常为数 GiB，以页面显示的官方仓库大小为准；至少预留 10 GiB 磁盘空间，建议主机有 8 GiB 或以上内存。Android 镜像和虚拟设备位于 `.apk_server/runtime/`，不占用 5 个 APK 的名额。
+- 首次下载通常为数 GiB，以页面显示的官方仓库大小为准；共享运行环境所在磁盘至少预留 10 GiB 空间，建议主机有 8 GiB 或以上内存。Android 镜像和虚拟设备位于插件共享运行环境目录，不占用 5 个 APK 的名额。
 - `auto` 模式先检查 KVM / WHPX / Hypervisor.Framework；不可用时自动尝试 Android Emulator 的纯软件模式。纯软件模式是上游非正式支持的慢速模式，首次启动可能需要很久，部分主机或镜像可能无法启动。插件无法保证任意电脑均能运行任意 APK。
 - 默认自动检测加速，也允许未开启虚拟化时尝试软件模式。`auto` 会读取检查器的实际状态；若检查通过但启动报告虚拟化不可用，会先终止失败进程、清理其独立 ADB，再自动尝试软件兼容模式。取消操作不会触发重试；明确选择 `hardware` 时保留硬件错误。
 - Windows 使用本机的硬件虚拟化接口，与 Linux 的 KVM 权限无关。插件不要求用户执行 Linux 权限命令，也不自动修改 BIOS、Hyper-V、WHPX 或系统权限。没有可用加速时尝试软件兼容模式，页面显示实际运行方式。软件兼容模式属于上游实验能力，不能保证所有 CPU 与系统组合都可启动。
@@ -56,6 +62,7 @@ Linux 原生工具使用插件自带的进程级禁转储保护，避免 WSL 将
 | 设置 | 默认 | 用途 |
 | --- | --- | --- |
 | `apkPreview.quickBoot` | `true` | Linux 硬件模式保存和恢复设备快照；纯软件模式、Windows 当前使用冷启动 |
+| `apkPreview.runtimeDirectory` | 留空 | 插件共享运行环境的绝对目录；默认使用插件全局持久目录，所有项目共用 |
 | `apkPreview.acceleration` | `auto` | `auto` 自动选择，`software` 强制软件运行，`hardware` 强制硬件加速 |
 | `apkPreview.bootTimeoutSeconds` | `900` | Android 启动等待秒数 |
 | `apkPreview.frameIntervalMs` | `500` | 每帧截图完成后的等待时间 |

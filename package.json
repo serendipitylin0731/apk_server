@@ -3,7 +3,7 @@
   "displayName": "APK Preview",
   "icon": "media/icon.png",
   "description": "在 VS Code 中安装并交互预览 APK，自动准备 Android 运行环境，支持手机 / 平板与最近使用缓存。",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {
@@ -75,6 +75,12 @@
     "configuration": {
       "title": "APK Preview",
       "properties": {
+        "apkPreview.runtimeDirectory": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "共享 Android 运行环境的绝对目录。留空时保存在插件的全局持久目录，所有工作区共用，重启和升级插件后继续复用。可指定空间充足的磁盘，例如 E:\\apk_server\\runtime。"
+        },
         "apkPreview.quickBoot": {
           "type": "boolean",
           "default": true,

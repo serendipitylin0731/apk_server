@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { ApkCache } from './cache';
 import { AndroidSession, AppInfo } from './android';
-import { Provisioner } from './provision';
+import { defaultRuntimeRoot, Provisioner } from './provision';
 import { Archive } from './repository';
 import { hash } from './io';
 import { CacheEntry, cancelled, isCancelled, message, Mode, Progress, Source } from './types';
@@ -30,7 +30,7 @@ function workspaceRoot(source: Source): string {
   const root = (uri && vscode.workspace.getWorkspaceFolder(uri)) ?? vscode.workspace.workspaceFolders?.[0];
   if (root && root.uri.scheme === 'file') { return root.uri.fsPath; }
   if (source.localPath) { return path.dirname(source.localPath); }
-  throw new Error('请先在 VS Code 中打开一个本地文件夹，用于存储 .apk_server 缓存和运行环境。');
+  throw new Error('请先在 VS Code 中打开一个本地文件夹，用于存储 .apk_server APK 缓存。');
 }
 
 class Preview implements vscode.Disposable {
@@ -140,7 +140,12 @@ class Preview implements vscode.Disposable {
           const entry = await this.cache!.get(this.source!, progress, controller.signal, force);
           this.history = await this.cache!.list(); await this.state();
           const config = vscode.workspace.getConfiguration('apkPreview');
-          const runtime = await new Provisioner(this.root!, (packages, total) => this.consent(packages, total)).ensure(config.get<number>('androidApi', 35), progress, controller.signal);
+          const configured = config.get<string>('runtimeDirectory', '').trim();
+          if (configured && !path.isAbsolute(configured)) { throw new Error('运行环境目录必须使用绝对路径。'); }
+          const savedRoot = this.context.globalState.get<string>('runtime-directory');
+          const runtimeRoot = configured || savedRoot || await defaultRuntimeRoot(this.context.globalStorageUri.fsPath);
+          if (!configured && !savedRoot) { await this.context.globalState.update('runtime-directory', runtimeRoot); }
+          const runtime = await new Provisioner(this.root!, (packages, total) => this.consent(packages, total, runtimeRoot), runtimeRoot).ensure(config.get<number>('androidApi', 35), progress, controller.signal);
           const sessionKey = `${runtime.sdk}:${config.get('acceleration')}:${config.get('bootTimeoutSeconds')}:${config.get('quickBoot')}`;
           if (this.session && this.sessionKey !== sessionKey) { await this.session.stop(); this.session = undefined; }
           if (!this.session) {
@@ -159,11 +164,11 @@ class Preview implements vscode.Disposable {
       if (this.ready) { this.startFrames(); }
     }
   }
-  private async consent(packages: Archive[], total: number): Promise<boolean> {
+  private async consent(packages: Archive[], total: number, directory: string): Promise<boolean> {
     const licenses = [...new Set(packages.map(pkg => pkg.license))];
     const key = `license-${hash(licenses.join('\n'))}`;
     if (this.context.globalState.get<boolean>(key)) { return true; }
-    const detail = `将从 Google 官方仓库下载约 ${(total / 1024 ** 3).toFixed(2)} GiB 的运行环境，存入工作区 .apk_server。需要至少 10 GiB 可用空间。\n\n包含：${packages.map(pkg => pkg.name).join('、')}。\n\n首次使用需阅读并同意 Android SDK 和系统镜像许可。`;
+    const detail = `将从 Google 官方仓库下载约 ${(total / 1024 ** 3).toFixed(2)} GiB 的运行环境，只需准备一次，后续工作区共同复用。需要至少 10 GiB 可用空间。\n\n保存位置：${directory}\n\n包含：${packages.map(pkg => pkg.name).join('、')}。\n\n首次使用需阅读并同意 Android SDK 和系统镜像许可。`;
     while (true) {
       const result = await vscode.window.showInformationMessage('下载 Android 运行环境', { modal: true, detail }, '阅读许可全文', '同意许可并下载');
       if (result === '同意许可并下载') { await this.context.globalState.update(key, true); return true; }
