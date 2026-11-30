@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.test-out/
+.apk_server/
+*.vsix
+!release/*.vsix
+*.bundle
+*.log

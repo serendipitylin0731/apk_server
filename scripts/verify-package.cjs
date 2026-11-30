@@ -1,0 +1,27 @@
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+
+async function verify(file) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-preview-vsix-'));
+  try {
+    await require('../dist/zip').extractZip(file, directory);
+    const base = path.join(directory, 'extension');
+    for (const filename of ['dist/extension.js', 'media/preview.js', 'media/preview.css', 'package.json', 'readme.md', 'changelog.md']) {
+      const stat = await fs.stat(path.join(base, filename));
+      if (!stat.size) throw new Error(`安装包包含空文件：${filename}`);
+    }
+    const entry = path.join(base, 'dist', 'extension.js');
+    const standalone = createRequire(entry);
+    for (const name of ['yauzl', '@xmldom/xmldom']) {
+      const resolved = standalone.resolve(name);
+      if (!resolved.startsWith(directory + path.sep)) throw new Error(`安装包缺少独立的运行依赖：${name}`);
+      standalone(name);
+    }
+    for (const name of ['./cache', './provision', './android']) standalone(name);
+    console.log('VSIX 校验通过：入口、页面资源、发布文档及独立运行依赖齐全。');
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
+}
+module.exports = { verify };
+if (require.main === module) verify(path.resolve(process.argv[2])).catch(error => { console.error(error); process.exitCode = 1; });

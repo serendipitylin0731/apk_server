@@ -1,0 +1,95 @@
+# APK Preview
+
+在 VS Code 中加载、安装并交互预览 APK。首次使用自动下载独立 Android 运行环境，无需提前安装 Android Studio、Java、SDK、真机或云服务。
+
+## 安装与使用
+
+1. 在 VS Code **1.140 或更高版本**的扩展面板菜单中选择 **从 VSIX 安装…**，安装 [`release/`](release/) 中的安装包。
+2. 打开一个工作区文件夹，点击资源管理器中的 `.apk` 文件，进入 **APK 安装预览**。也可以右键 APK，选择 **APK Preview: 选择 APK 预览**。
+3. 点击 **加载预览**。本地文件会流式复制到工作区根目录的 `.apk_server/cache/`；URL 来源会下载到这里。页面和 VS Code 通知均显示进度，可以取消。
+4. 首次使用会显示 Google 官方运行环境的下载体积和许可。阅读并同意后，插件自动下载、校验、解压并创建 Android 虚拟设备，随后安装并启动 APK。
+5. 点击 **手机竖屏 / 平板横屏** 切换；在画面上点击、拖动滑动，使用下方返回、主屏、最近应用按键。文字框暂支持英文、数字及半角符号。
+6. 通过 **选择本地 APK**、**从 URL 下载** 或 **最近使用** 切换其他版本。最近列表点击后自动加载，缓存命中时跳过下载，并复用已启动的 Android 进程。**重新下载并加载** 可以更新内容发生变化的 URL。
+
+如果其他扩展接管了 APK 文件，使用 VS Code 的 **重新打开编辑器的方式… → APK 安装预览**。
+
+## 运行环境
+
+所有运行时依赖均由插件从 `dl.google.com` 的 Android 官方仓库下载，不使用收费云服务，也不上传 APK。采用独立 AVD 和独立 ADB 服务端口，不安装到已有模拟器或手机。关闭预览页或停用插件时关闭它创建的 Android 进程。
+
+- 支持的目标平台：Windows x64、Linux x64、macOS Intel 和 Apple Silicon。尚未对所有平台进行实机验收。
+- 默认 Android 15 / API 35、Google APIs 镜像；可以在设置中调整 API。API 过低或 CPU ABI 不匹配的 APK 会返回 Android 的实际安装错误。
+- 首次下载通常为数 GiB，以页面显示的官方仓库大小为准；至少预留 10 GiB 磁盘空间，建议主机有 8 GiB 或以上内存。Android 镜像和虚拟设备位于 `.apk_server/runtime/`，不占用 5 个 APK 的名额。
+- `auto` 模式先检查 KVM / WHPX / Hypervisor.Framework；不可用时自动尝试 Android Emulator 的纯软件模式。纯软件模式是上游非正式支持的慢速模式，首次启动可能需要很久，部分主机或镜像可能无法启动。插件无法保证任意电脑均能运行任意 APK。
+- 使用连续 PNG 截图显示真实 Android 画面，默认每次截图完成后等待 500 ms；适用于界面和版本检查，不适合视频、游戏或流畅度评估。受保护的窗口可能无法截图。
+- 手机为 720×1280、320 dpi；平板为 1200×1920、240 dpi 并旋转横屏，短边 800 dp，可触发 Android 平板布局。应用声明固定方向或不提供平板布局时，遵循应用实际行为。
+- 同包名降级或签名不同导致 Android 拒绝覆盖时，会在**插件自己的虚拟设备中**卸载该应用后重新安装，该应用的预览数据会清空。
+- VS Code Remote / SSH / WSL 下运行环境下载并运行在扩展宿主所在机器，画面通过 VS Code 通道传输。虚拟工作区、浏览器版 VS Code、不受信任的工作区不支持运行。
+
+## 缓存规则
+
+缓存目录为 APK 所属工作区根目录的 `.apk_server/cache/`。未打开工作区时，本地 APK 使用其所在目录；URL 下载必须先打开一个本地文件夹。多根工作区优先使用 APK 所属根目录。
+
+- 每个工作区最多保留 **5 个完整 APK 缓存**；开始第 6 个下载之前先删除 `lastAccess` 最小的缓存。
+- 每次加载缓存都更新访问时间，重新打开 VS Code 后仍保留顺序。
+- 本地源文件大小、修改时间或变更时间变化时替换旧缓存；每次命中缓存都校验 SHA-256，损坏时重新获取。
+- 流式写入 `.part` 文件，完整传输并验证 APK ZIP 中的 `AndroidManifest.xml` 后才提交；失败或取消会清理临时文件。Android 安装器进一步验证 APK 的签名和可安装性。
+- 缓存使用跨进程文件锁、原子索引和启动恢复，避免多个窗口同时下载时超出名额。运行环境另有安装锁。
+- URL 缓存不自动探测服务端变化；同 URL 有新版时使用 **重新下载并加载**。带签名的 URL 会保存在本地索引中，请不要把 `.apk_server` 提交到 Git。
+
+`.apk_server/` 已在本仓库的 `.gitignore` 中排除。在其他工作区使用时，建议也加入该规则。移除工作区中的 `.apk_server/` 可以删除 APK、Android 镜像和虚拟设备；下次使用会重新下载。
+
+## 设置
+
+| 设置 | 默认 | 用途 |
+| --- | --- | --- |
+| `apkPreview.acceleration` | `auto` | `auto` 自动选择，`software` 强制软件运行，`hardware` 强制硬件加速 |
+| `apkPreview.bootTimeoutSeconds` | `900` | Android 启动等待秒数 |
+| `apkPreview.frameIntervalMs` | `500` | 每帧截图完成后的等待时间 |
+| `apkPreview.androidApi` | `35` | 系统 API，支持 30 / 33 / 34 / 35 / 36，切换后需要新的运行环境 |
+
+遇到下载或启动失败，执行 **APK Preview: 查看运行日志**，检查 Google 官方仓库连接、主机运行库、磁盘空间和 Android 安装错误。下载可以取消后重试，不会把半成品当成有效缓存。
+
+## 开发与验证
+
+```bash
+npm ci
+npm run check
+npm test
+npm run package
+```
+
+也可以在本仓库按 `F5` 启动扩展开发宿主，再选取一个真实 APK。
+
+自动化测试覆盖 LRU 淘汰、并行访问、缓存损坏与源文件更新、HTTP 重定向与错误、未知长度进度、取消、校验和、官方仓库解析、自动准备运行环境、ZIP 解压与路径安全，以及 Android 命令的超时和取消。下载测试使用受控 HTTP 响应和小型 ZIP 样本，不代表真实系统镜像启动验收。
+
+实机验收时，应测试：首次无 SDK 加载 → 下载与自动启动 → 点击和滑动 → 切换平板 → 切换同包名高低版本 → 访问旧缓存后加载第 6 个 APK → 重启 VS Code 检查 LRU → 关闭页面检查进程退出。
+
+## 版本与 GitHub Release
+
+仓库：[serendipitylin0731/apk_server](https://github.com/serendipitylin0731/apk_server)。安装包放在项目根目录的 `release/`，格式为 `apk-preview-<版本>.vsix`，附带 SHA-256 文件。
+
+首版为 `0.1.0`。之后根据更新规模选择：
+
+| 更新范围 | 命令 | 例如 |
+| --- | --- | --- |
+| 修复问题、细节调整 | `npm run release:version -- patch` | `0.1.0 → 0.1.1` |
+| 新增兼容功能 | `npm run release:version -- minor` | `0.1.0 → 0.2.0` |
+| 破坏兼容或重大重构 | `npm run release:version -- major` | `0.1.0 → 1.0.0` |
+
+先将更新内容写入 `CHANGELOG.md` 的 `[Unreleased]` 下，再运行相应命令。脚本会同步 `package.json`、锁文件及发布记录。测试和打包通过后提交源码与 `release/` 中的安装包，再推送版本标签：
+
+```bash
+npm run check
+npm test
+npm run package
+git add .
+git commit -m "Release 0.1.0"
+git tag v0.1.0
+git push origin main
+git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` 将验证版本、测试、重新打包并将 VSIX 和 SHA-256 上传到对应 GitHub Release；使用 GitHub Actions 自带的 `GITHUB_TOKEN`，不需要额外保存发布密钥。GitHub Actions 必须在仓库中启用。当前开发环境能否直接推送和发布取决于其 GitHub 网络连接及仓库写权限。
+
+官方实现依据：[VS Code Custom Editor API](https://code.visualstudio.com/api/extension-guides/custom-editors)、[ADB](https://developer.android.com/tools/adb)、[Android Emulator 命令行](https://developer.android.com/studio/run/emulator-commandline)、[Android 虚拟化与图形加速](https://developer.android.com/studio/run/emulator-acceleration)。

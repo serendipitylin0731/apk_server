@@ -1,0 +1,40 @@
+name: Publish GitHub Release
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Check tag and package version
+        env:
+          RELEASE_REF: ${{ github.ref_name }}
+        run: node -e 'if (process.env.RELEASE_REF !== "v" + require("./package.json").version) throw new Error("请在对应版本标签上运行发布任务")'
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run package
+      - run: node scripts/release-notes.cjs > /tmp/apk-preview-release-notes.md
+      - name: Publish VSIX and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          PACKAGE_VERSION="${RELEASE_TAG#v}"
+          VSIX="release/apk-preview-${PACKAGE_VERSION}.vsix"
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$VSIX" "${VSIX}.sha256" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$VSIX" "${VSIX}.sha256" --verify-tag --title "APK Preview $RELEASE_TAG" --notes-file /tmp/apk-preview-release-notes.md
+          fi

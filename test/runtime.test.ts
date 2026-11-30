@@ -1,0 +1,139 @@
+import { test, mock } from 'node:test';
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import https from 'node:https';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import net from 'node:net';
+import { parseRepository, host, selectPackages } from '../src/repository';
+import { Provisioner } from '../src/provision';
+import { extractZip, safeZipPath } from '../src/zip';
+import { AndroidSession, parseBadging, profiles, shellQuote } from '../src/android';
+import { run } from '../src/process';
+import { mockHttp, packageXml, repositoryXml, zip } from './helpers';
+
+test('repository selects stable packages and the right CPU / OS archive', () => {
+  const body = Buffer.from('x');
+  const xml = repositoryXml([
+    packageXml('emulator', 'emulator-linux_x64.zip', body).replace('<archive>', '<archive><host-os>linux</host-os>'),
+    packageXml('emulator', 'emulator-darwin_aarch64.zip', body).replace('<archive>', '<archive><host-os>macosx</host-os>'),
+    packageXml('emulator', 'preview.zip', body, '<revision><preview>1</preview></revision>')
+  ]);
+  const linux = parseRepository(xml, 'https://dl.google.com/android/repository/repository2-3.xml', 'linux', 'x64');
+  assert.equal(linux.length, 1); assert.ok(linux[0].url.endsWith('linux_x64.zip'));
+  const mac = parseRepository(xml, 'https://dl.google.com/android/repository/repository2-3.xml', 'darwin', 'arm64'); assert.equal(mac.length, 1); assert.ok(mac[0].url.includes('aarch64'));
+  assert.throws(() => host('linux', 'arm64'), /暂不支持/);
+  assert.throws(() => parseRepository('<!DOCTYPE x><sdk/>', 'https://dl.google.com/'), /外部实体/);
+  assert.throws(() => selectPackages([], [], 35, 'x86_64'), /没有完整/);
+});
+test('automatic provisioning downloads, verifies, extracts and creates AVD without Java or SDK', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-provision-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const abi = host().abi; const base = 'https://dl.google.com/android/repository/'; const images = base + 'sys-img/google_apis/';
+  const archives = [zip({ [`platform-tools/adb${suffix}`]: 'adb' }), zip({ [`emulator/emulator${suffix}`]: 'emulator' }), zip({ [`android-15/aapt2${suffix}`]: 'aapt2' }), zip({ [`${abi}/system.img`]: 'system-image', [`${abi}/kernel-ranchu`]: 'kernel' })];
+  const repository = repositoryXml([packageXml('platform-tools', 'platform.zip', archives[0]), packageXml('emulator', host().arm ? 'emu-aarch64.zip' : 'emu-x64.zip', archives[1]), packageXml('build-tools;35.0.0', 'build.zip', archives[2])]);
+  const imageRepo = repositoryXml([packageXml(`system-images;android-35;google_apis;${abi}`, 'image.zip', archives[3])]);
+  const calls: string[] = [];
+  const mocked = mockHttp(https, {
+    [base + 'repository2-3.xml']: { body: repository }, [images + 'sys-img2-3.xml']: { body: imageRepo },
+    [base + 'platform.zip']: { body: archives[0] }, [base + (host().arm ? 'emu-aarch64.zip' : 'emu-x64.zip')]: { body: archives[1] },
+    [base + 'build.zip']: { body: archives[2] }, [images + 'image.zip']: { body: archives[3] }
+  }, calls); t.after(() => mocked.mock.restore());
+  let consents = 0;
+  const provision = new Provisioner(root, async (packages, total) => { consents++; assert.equal(packages.length, 4); assert.equal(total, archives.reduce((n, b) => n + b.length, 0)); return true; });
+  const runtime = await provision.ensure(35, () => undefined);
+  assert.equal(await fs.readFile(runtime.adb, 'utf8'), 'adb'); assert.equal(await fs.readFile(runtime.aapt2, 'utf8'), 'aapt2');
+  assert.match(await fs.readFile(path.join(runtime.avdHome, runtime.avd + '.avd/config.ini'), 'utf8'), /image.sysdir.1=/);
+  const cached = await provision.ensure(35, () => undefined); assert.deepEqual(cached, runtime); assert.equal(consents, 1); assert.equal(calls.length, 6);
+});
+test('ZIP extraction preserves executable bits and safe symlinks; traversal is rejected', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-zip-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const archive = path.join(root, 'runtime.zip'); await fs.writeFile(archive, zip({ 'bin/tool': 'executable', 'bin/alias': 'tool' }, { 'bin/tool': 0o100755, 'bin/alias': 0o120777 }));
+  const out = path.join(root, 'out'); await extractZip(archive, out);
+  assert.equal((await fs.stat(path.join(out, 'bin/tool'))).mode & 0o777, 0o755); assert.equal(await fs.readlink(path.join(out, 'bin/alias')), 'tool');
+  for (const name of ['../escape', '/absolute', 'a/../../escape', 'C:/Windows', 'a\\..\\escape']) { assert.throws(() => safeZipPath(out, name)); }
+  const bad = path.join(root, 'bad.zip'); await fs.writeFile(bad, zip({ 'bin/alias': '../../escape' }, { 'bin/alias': 0o120777 }));
+  await assert.rejects(extractZip(bad, path.join(root, 'bad')), /超出解压目录/);
+});
+test('APK metadata and display modes use real Android package and tablet density', () => {
+  assert.deepEqual(parseBadging("package: name='com.example.app' versionCode='2' versionName='1.2'\napplication-label:'Example'\nlaunchable-activity: name='com.example.app.Main'"), { packageName: 'com.example.app', activity: 'com.example.app.Main', version: '1.2', label: 'Example' });
+  assert.throws(() => parseBadging("package: name='com.example.app'"), /Activity/);
+  assert.equal(profiles.phone.rotation, '0'); assert.equal(profiles.tablet.rotation, '1');
+  assert.ok(1200 * 160 / Number(profiles.tablet.density) >= 600);
+  assert.equal(shellQuote("a'$(id)"), "'a'\\''$(id)'");
+});
+test('child command execution supports cancellation, timeout, and nonzero exits', async () => {
+  const mocked = mock.method(childProcess, 'spawn', ((_file: string, args: string[]) => {
+    const child = new EventEmitter() as EventEmitter & { stdout: PassThrough; stderr: PassThrough; kill: () => void };
+    child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => { queueMicrotask(() => child.emit('close', null)); };
+    queueMicrotask(() => {
+      if (args[0] === 'ok') { child.stdout.write('ok'); child.emit('close', 0); }
+      if (args[0] === 'fail') { child.stderr.write('failure'); child.emit('close', 1); }
+    });
+    return child;
+  }) as unknown as typeof childProcess.spawn);
+  try {
+    assert.equal((await run('fake-adb', ['ok'])).toString(), 'ok');
+    await assert.rejects(run('fake-adb', ['fail']), /failure/);
+    await assert.rejects(run('fake-adb', ['wait'], { timeout: 20 }), /超时/);
+    const controller = new AbortController(); const pending = run('fake-adb', ['wait'], { signal: controller.signal }); controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+  } finally { mocked.mock.restore(); }
+});
+test('Android session boots in software mode, installs, switches versions and handles input without rebooting', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-session-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const avdHome = path.join(root, 'avd'); await fs.mkdir(path.join(avdHome, 'preview.avd'), { recursive: true });
+  const runtime = { sdk: root, adb: 'fixture-adb', emulator: 'fixture-emulator', aapt2: 'fixture-aapt2', image: root, avd: 'preview', avdHome, androidHome: root, api: 35, abi: 'x86_64' };
+  class Child extends EventEmitter {
+    stdout = new PassThrough(); stderr = new PassThrough(); exitCode: number | null = null; signalCode: NodeJS.Signals | null = null;
+    finish(code = 0) { this.exitCode = code; this.emit('close', code); }
+    kill() { this.finish(); return true; }
+  }
+  let emulator: Child | undefined; let launches = 0; let installs = 0; let forcedDowngrade = false;
+  const commands: string[][] = [];
+  const png = Buffer.alloc(24); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png); png.writeUInt32BE(720, 16); png.writeUInt32BE(1280, 20);
+  const spawned = mock.method(childProcess, 'spawn', ((file: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
+    const child = new Child(); commands.push([file, ...args]);
+    queueMicrotask(() => {
+      if (file === 'fixture-aapt2') { child.stdout.write("package: name='com.example.app' versionName='1'\nlaunchable-activity: name='com.example.app.Main'\n"); }
+      else if (file === 'fixture-emulator') {
+        if (args.includes('-accel-check')) { child.stderr.write('No KVM available'); child.finish(1); return; }
+        launches++; emulator = child; assert.equal(options.env.ANDROID_I_WANT_MY_TCG, 'yes'); assert.ok(args.includes('off')); return;
+      } else if (file === 'fixture-adb') {
+        if (args.includes('getprop')) child.stdout.write('1\n');
+        else if (args.includes('install')) {
+          installs++;
+          if (installs === 2 && !forcedDowngrade) { forcedDowngrade = true; child.stderr.write('INSTALL_FAILED_VERSION_DOWNGRADE'); child.finish(1); return; }
+          child.stdout.write('Success\n');
+        } else if (args.includes('uninstall')) child.stdout.write('Success\n');
+        else if (args.includes('screencap')) child.stdout.write(png);
+        else if (args.includes('am')) child.stdout.write('Status: ok\n');
+        else if (args.includes('emu')) emulator?.finish();
+      }
+      child.finish();
+    });
+    return child;
+  }) as unknown as typeof childProcess.spawn);
+  const ports = mock.method(net, 'createServer', (() => {
+    const server = new EventEmitter() as EventEmitter & { listen: (port: number, host: string, callback: () => void) => void; address: () => { port: number }; close: (callback: () => void) => void };
+    let port = 0; server.listen = (value, _host, callback) => { port = value || 45000; callback(); }; server.address = () => ({ port }); server.close = callback => callback(); return server;
+  }) as unknown as typeof net.createServer);
+  t.after(() => { spawned.mock.restore(); ports.mock.restore(); });
+  const session = new AndroidSession(runtime, { acceleration: 'auto', bootTimeoutSeconds: 60 }, () => undefined);
+  t.after(() => session.stop());
+  const messages: string[] = [];
+  const signal = new AbortController().signal;
+  await session.start('v1.apk', 'phone', text => messages.push(text), signal);
+  assert.deepEqual(await session.frame(), png);
+  await session.input({ type: 'tap', x: 10, y: 20 }, { width: 720, height: 1280 });
+  await session.input({ type: 'text', text: "$(id)'" }, { width: 720, height: 1280 });
+  await session.start('v2.apk', 'tablet', text => messages.push(text), signal);
+  assert.equal(launches, 1); assert.equal(installs, 3); assert.ok(messages.some(text => text.includes('重置')));
+  assert.ok(commands.some(args => args.includes('density') && args.includes('240')));
+  assert.ok(commands.some(args => args.includes(shellQuote("$(id)'"))));
+  assert.ok(commands.filter(args => args.includes('fixture-adb')).every(args => args[1] === '-P'));
+  await session.stop(); assert.equal(emulator?.exitCode, 0);
+});

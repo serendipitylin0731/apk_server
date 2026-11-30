@@ -1,0 +1,5 @@
+// Run in one process so tests also work in restricted containers that cannot
+// pass the Node test runner protocol through subprocess pipes.
+import './cache.test';
+import './download.test';
+import './runtime.test';

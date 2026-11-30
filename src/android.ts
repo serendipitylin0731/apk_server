@@ -1,0 +1,176 @@
+import { ChildProcess, spawn } from 'node:child_process';
+import * as net from 'node:net';
+import * as path from 'node:path';
+import * as fs from 'node:fs/promises';
+import { acquireLock, delay } from './io';
+import { run } from './process';
+import { RuntimePaths } from './provision';
+import { aborted, Mode, Progress } from './types';
+
+export interface AppInfo { packageName: string; activity: string; version: string; label: string }
+export interface AndroidOptions { acceleration: 'auto' | 'software' | 'hardware'; bootTimeoutSeconds: number }
+export const profiles = { phone: { size: '720x1280', density: '320', rotation: '0' }, tablet: { size: '1200x1920', density: '240', rotation: '1' } } as const;
+export function parseBadging(output: string): AppInfo {
+  const packageName = /^package:.*?name='([^']+)'/m.exec(output)?.[1] ?? '';
+  const activity = /^launchable-activity:.*?name='([^']+)'/m.exec(output)?.[1] ?? '';
+  if (!/^[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*$/.test(packageName)) { throw new Error('APK 包名无法识别。'); }
+  if (!/^[\w.$]+$/.test(activity)) { throw new Error('APK 没有可启动的桌面 Activity，不能直接预览。'); }
+  return { packageName, activity, version: /^package:.*?versionName='([^']*)'/m.exec(output)?.[1] ?? '', label: /^application-label(?:-zh-CN)?:'([^']*)'/m.exec(output)?.[1] ?? packageName };
+}
+export function shellQuote(value: string): string { return "'" + value.replace(/'/g, "'\\''") + "'"; }
+export class AndroidSession {
+  private process?: ChildProcess;
+  private serial = '';
+  private serverPort = 0;
+  private env: NodeJS.ProcessEnv;
+  private diagnostics = '';
+  private captureController = new AbortController();
+  private control = Promise.resolve();
+  private stopPromise?: Promise<void>;
+  private booted = false;
+  private releaseLock?: () => Promise<void>;
+  constructor(private readonly runtime: RuntimePaths, private readonly options: AndroidOptions, private readonly log: (line: string) => void) {
+    this.env = { ...process.env, ANDROID_HOME: runtime.sdk, ANDROID_SDK_ROOT: runtime.sdk, ANDROID_AVD_HOME: runtime.avdHome,
+      ANDROID_USER_HOME: runtime.androidHome, ANDROID_EMULATOR_HOME: runtime.androidHome,
+      // Keep ADB keys/state inside the plugin's runtime instead of changing ~/.android.
+      ANDROID_SDK_HOME: path.dirname(runtime.androidHome) };
+  }
+  async start(apk: string, mode: Mode, progress: Progress, signal: AbortSignal): Promise<AppInfo> {
+    const info = parseBadging((await run(this.runtime.aapt2, ['dump', 'badging', apk], { signal })).toString());
+    if (!this.booted) { await this.boot(progress, signal); }
+    await this.setMode(mode, signal);
+    return this.install(apk, info, progress, signal);
+  }
+  private async boot(progress: Progress, signal: AbortSignal): Promise<void> {
+    progress('正在准备独立 Android 设备（其他窗口使用时会等待）');
+    this.releaseLock = await acquireLock(path.join(this.runtime.avdHome, `${this.runtime.avd}.session.lock`), signal);
+    progress('正在检查 Android 运行方式');
+    let software = this.options.acceleration === 'software';
+    if (this.options.acceleration !== 'software') {
+      try { await run(this.runtime.emulator, ['-accel-check'], { env: this.env, signal }); }
+      catch (error) {
+        aborted(signal);
+        if (this.options.acceleration === 'hardware') { throw new Error(`硬件加速不可用，可在设置中切换到 auto / software。${(error as Error).message}`); }
+        software = true;
+      }
+    }
+    this.serverPort = await this.freePort();
+    const port = await this.emulatorPort(); this.serial = `emulator-${port}`;
+    this.env.ANDROID_ADB_SERVER_PORT = String(this.serverPort);
+    this.env.ADB_SERVER_SOCKET = `tcp:localhost:${this.serverPort}`;
+    const args = ['-avd', this.runtime.avd, '-port', String(port), '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-gpu', 'swiftshader', '-accel', software ? 'off' : 'on'];
+    if (software) { this.env.ANDROID_I_WANT_MY_TCG = 'yes'; }
+    this.log(`启动 Android ${this.runtime.api} (${this.runtime.abi}), ${software ? '纯软件模式' : '硬件加速'}，设备 ${this.serial}`);
+    progress(software ? '正在启动 Android（纯软件模式，首次可能需要数分钟）' : '正在启动 Android');
+    await run(this.runtime.adb, ['-P', String(this.serverPort), 'start-server'], { env: this.env, signal });
+    aborted(signal);
+    this.process = spawn(this.runtime.emulator, args, { env: this.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let spawnError: Error | undefined;
+    this.process.on('error', error => { spawnError = error; });
+    const output = (chunk: Buffer) => { const line = chunk.toString(); this.diagnostics = (this.diagnostics + line).slice(-12_000); this.log(line); };
+    this.process.stdout?.on('data', output); this.process.stderr?.on('data', output);
+    const start = Date.now();
+    while (true) {
+      aborted(signal);
+      if (spawnError) { throw spawnError; }
+      if (this.process.exitCode !== null || this.process.signalCode !== null) { throw new Error(`Android 启动失败。${this.diagnostics}`); }
+      if (Date.now() - start > this.options.bootTimeoutSeconds * 1000) { throw new Error(`Android 启动超时。纯软件模式较慢，可增加 bootTimeoutSeconds 或启用系统虚拟化。${this.diagnostics}`); }
+      try {
+        if ((await this.adb(['shell', 'getprop', 'sys.boot_completed'], signal, 5000)).toString().trim() === '1') { break; }
+      } catch { aborted(signal); }
+      progress(`等待 Android 启动${software ? '（纯软件模式）' : ''} · ${Math.floor((Date.now() - start) / 1000)} 秒`);
+      await delay(1500, signal);
+    }
+    await this.adb(['shell', 'input', 'keyevent', '82'], signal);
+    this.booted = true;
+  }
+  private async install(apk: string, info: AppInfo, progress: Progress, signal: AbortSignal): Promise<AppInfo> {
+    progress(`正在安装 ${info.label}${info.version ? ' · ' + info.version : ''}`);
+    let installed: string;
+    try { installed = (await this.adb(['install', '-r', '-d', apk], signal, 180_000)).toString(); }
+    catch (error) {
+      aborted(signal);
+      if (!/INSTALL_FAILED_VERSION_DOWNGRADE|INSTALL_FAILED_UPDATE_INCOMPATIBLE/.test((error as Error).message)) { throw error; }
+      // Only our private AVD is touched. Release APK downgrades and different
+      // signing keys need a fresh install; Android otherwise refuses the switch.
+      progress('版本或签名不兼容，正在重置此应用的预览数据');
+      const removed = (await this.adb(['uninstall', info.packageName], signal)).toString();
+      if (!/Success/.test(removed)) { throw new Error(`无法重置预览应用：${removed}`); }
+      installed = (await this.adb(['install', apk], signal, 180_000)).toString();
+    }
+    if (!/Success/.test(installed)) { throw new Error(`APK 安装失败：${installed}`); }
+    progress('正在启动应用');
+    const launched = (await this.adb(['shell', 'am', 'start', '-W', '-n', `${info.packageName}/${info.activity}`], signal)).toString();
+    if (/Error:|Exception|Status:\s*(?!ok\b)\w+/i.test(launched)) { throw new Error(`应用启动失败：${launched}`); }
+    return info;
+  }
+  async setMode(mode: Mode, signal?: AbortSignal): Promise<void> {
+    const profile = profiles[mode];
+    await this.adb(['shell', 'wm', 'size', profile.size], signal);
+    await this.adb(['shell', 'wm', 'density', profile.density], signal);
+    await this.adb(['shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0'], signal);
+    await this.adb(['shell', 'settings', 'put', 'system', 'user_rotation', profile.rotation], signal);
+    await delay(400, signal);
+  }
+  async frame(): Promise<Buffer> {
+    const png = await this.adb(['exec-out', 'screencap', '-p'], this.captureController.signal, 15_000);
+    if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) { throw new Error('Android 返回了无效的截图。'); }
+    return png;
+  }
+  input(action: { type: string; x?: number; y?: number; x2?: number; y2?: number; duration?: number; key?: string; text?: string }, dimensions: { width: number; height: number }): Promise<void> {
+    const coordinate = (value: unknown, max: number) => {
+      if (typeof value !== 'number' || !Number.isFinite(value)) { throw new Error('无效的触控坐标。'); }
+      return String(Math.max(0, Math.min(max - 1, Math.round(value))));
+    };
+    // Serialize gestures so a fast click cannot overtake a swipe.
+    const next = this.control.then(async () => {
+      const args = ['shell', 'input'];
+      if (action.type === 'tap') { args.push('tap', coordinate(action.x, dimensions.width), coordinate(action.y, dimensions.height)); }
+      else if (action.type === 'swipe') {
+        args.push('swipe', coordinate(action.x, dimensions.width), coordinate(action.y, dimensions.height), coordinate(action.x2, dimensions.width), coordinate(action.y2, dimensions.height), String(Math.max(100, Math.min(2000, Number(action.duration) || 300))));
+      } else if (action.type === 'key') {
+        const code = ({ back: '4', home: '3', recent: '187', enter: '66', delete: '67' } as Record<string, string>)[action.key ?? ''];
+        if (!code) { throw new Error('无效的按键。'); } args.push('keyevent', code);
+      } else if (action.type === 'text') {
+        if (typeof action.text !== 'string' || !/^[\x20-\x7E]{1,200}$/.test(action.text)) { throw new Error('文字输入暂支持 1–200 个英文、数字及半角符号。'); }
+        args.push('text', shellQuote(action.text.replace(/ /g, '%s')));
+      } else { throw new Error('未知操作。'); }
+      await this.adb(args, this.captureController.signal);
+    });
+    this.control = next.catch(() => undefined); return next;
+  }
+  stop(): Promise<void> { return this.stopPromise ??= this.stopInternal(); }
+  private async stopInternal(): Promise<void> {
+    this.captureController.abort();
+    const child = this.process;
+    if (child && child.exitCode === null && child.signalCode === null) {
+      try { await this.adb(['emu', 'kill'], undefined, 5000); } catch { child.kill(); }
+      await Promise.race([new Promise<void>(resolve => { if (child.exitCode !== null || child.signalCode !== null) { resolve(); } else { child.once('close', () => resolve()); } }), delay(5000)]);
+      if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); }
+    }
+    if (this.serverPort) { await run(this.runtime.adb, ['-P', String(this.serverPort), 'kill-server'], { env: this.env, timeout: 5000 }).catch(error => this.log(String(error))); }
+    this.process = undefined;
+    this.booted = false;
+    // Remove stale locks only after our emulator has exited.
+    if (this.releaseLock && (!child || child.exitCode !== null || child.signalCode !== null)) {
+      const avd = path.join(this.runtime.avdHome, `${this.runtime.avd}.avd`);
+      for (const name of await fs.readdir(avd).catch(() => [])) { if (name.endsWith('.lock')) { await fs.rm(path.join(avd, name), { recursive: true, force: true }); } }
+    }
+    await this.releaseLock?.(); this.releaseLock = undefined;
+  }
+  private adb(args: string[], signal?: AbortSignal, timeout?: number): Promise<Buffer> {
+    return run(this.runtime.adb, ['-P', String(this.serverPort), '-s', this.serial, ...args], { signal, timeout, env: this.env });
+  }
+  private freePort(port = 0): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const server = net.createServer(); server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => { const result = (server.address() as net.AddressInfo).port; server.close(error => error ? reject(error) : resolve(result)); });
+    });
+  }
+  private async emulatorPort(): Promise<number> {
+    for (let port = 5554; port < 5586; port += 2) {
+      try { await this.freePort(port); await this.freePort(port + 1); return port; } catch { /* next pair */ }
+    }
+    throw new Error('没有可用的 Android 模拟器端口。');
+  }
+}
