@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { atomicJson, exists, hash, locked, readUrl, transfer } from './io';
+import { atomicJson, hash, locked, readUrl, transfer } from './io';
 import { Archive, host, parseRepository, selectPackages } from './repository';
 import { extractZip } from './zip';
 import { aborted, cancelled, Progress } from './types';
@@ -18,7 +18,7 @@ export class Provisioner {
         const saved = JSON.parse(await fs.readFile(marker, 'utf8')) as RuntimePaths;
         // Recompute paths so a copied workspace never executes an old absolute path.
         const paths = this.paths(directory, api, target.abi, path.basename(path.dirname(saved.aapt2)));
-        if ((await Promise.all([paths.adb, paths.emulator, paths.aapt2, path.join(paths.image, 'system.img')].map(exists))).every(Boolean)) { await this.createAvd(paths); return paths; }
+        if ((await Promise.all([paths.adb, paths.emulator, paths.aapt2, path.join(paths.image, 'system.img')].map(file => this.isFile(file)))).every(Boolean)) { await this.createAvd(paths); return paths; }
       } catch { /* interrupted setup: safely rebuild this owned runtime */ }
       progress('正在读取 Android 官方运行环境信息');
       const repoUrl = 'https://dl.google.com/android/repository/repository2-3.xml';
@@ -72,13 +72,16 @@ export class Provisioner {
       avd: 'APK_Preview_' + hash(directory).slice(0, 12), avdHome: path.join(directory, 'avd'), androidHome: path.join(directory, 'android-home'), api, abi };
   }
   private async findRoot(directory: string, file: string, depth = 0): Promise<string> {
-    if (await exists(path.join(directory, file))) { return directory; }
+    if (await this.isFile(path.join(directory, file))) { return directory; }
     if (depth < 3) {
       for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
         if (entry.isDirectory()) { try { return await this.findRoot(path.join(directory, entry.name), file, depth + 1); } catch { /* another archive directory */ } }
       }
     }
     throw new Error(`官方压缩包缺少 ${file}，请重试。`);
+  }
+  private async isFile(file: string): Promise<boolean> {
+    return fs.stat(file).then(stat => stat.isFile(), () => false);
   }
   private async createAvd(runtime: RuntimePaths): Promise<void> {
     const avd = path.join(runtime.avdHome, `${runtime.avd}.avd`);

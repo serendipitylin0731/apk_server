@@ -46,8 +46,16 @@ test('automatic provisioning downloads, verifies, extracts and creates AVD witho
   const provision = new Provisioner(root, async (packages, total) => { consents++; assert.equal(packages.length, 4); assert.equal(total, archives.reduce((n, b) => n + b.length, 0)); return true; });
   const runtime = await provision.ensure(35, () => undefined);
   assert.equal(await fs.readFile(runtime.adb, 'utf8'), 'adb'); assert.equal(await fs.readFile(runtime.aapt2, 'utf8'), 'aapt2');
+  assert.ok((await fs.stat(runtime.emulator)).isFile(), 'emulator/emulator must resolve to the executable, not the containing directory');
+  assert.equal(await fs.readFile(runtime.emulator, 'utf8'), 'emulator');
   assert.match(await fs.readFile(path.join(runtime.avdHome, runtime.avd + '.avd/config.ini'), 'utf8'), /image.sysdir.1=/);
   const cached = await provision.ensure(35, () => undefined); assert.deepEqual(cached, runtime); assert.equal(consents, 1); assert.equal(calls.length, 6);
+  await t.test('a directory at the cached executable path forces a clean rebuild', async () => {
+    await fs.rm(runtime.emulator); await fs.mkdir(runtime.emulator);
+    const rebuilt = await provision.ensure(35, () => undefined);
+    assert.ok((await fs.stat(rebuilt.emulator)).isFile());
+    assert.equal(consents, 2); assert.equal(calls.length, 12);
+  });
 });
 test('ZIP extraction preserves executable bits and safe symlinks; traversal is rejected', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-zip-')); t.after(() => fs.rm(root, { recursive: true, force: true }));

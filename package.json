@@ -2,36 +2,114 @@
   "name": "apk-preview",
   "displayName": "APK Preview",
   "description": "在 VS Code 中安装并交互预览 APK，自动准备 Android 运行环境，支持手机 / 平板与最近使用缓存。",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "apk-preview-local",
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/serendipitylin0731/apk_server.git" },
-  "engines": { "vscode": "^1.140.0" },
-  "categories": ["Other", "Visualization"],
-  "keywords": ["apk", "android", "emulator", "preview"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/serendipitylin0731/apk_server.git"
+  },
+  "engines": {
+    "vscode": "^1.140.0"
+  },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "keywords": [
+    "apk",
+    "android",
+    "emulator",
+    "preview"
+  ],
   "main": "./dist/extension.js",
-  "extensionKind": ["workspace"],
-  "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": false },
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": false
+  },
   "contributes": {
-    "customEditors": [{
-      "viewType": "apkPreview.editor",
-      "displayName": "APK 安装预览",
-      "selector": [{ "filenamePattern": "*.apk" }, { "filenamePattern": "*.APK" }],
-      "priority": "default"
-    }],
-    "commands": [
-      { "command": "apkPreview.open", "title": "APK Preview: 选择 APK 预览" },
-      { "command": "apkPreview.openUrl", "title": "APK Preview: 从 URL 下载并预览" },
-      { "command": "apkPreview.logs", "title": "APK Preview: 查看运行日志" }
+    "customEditors": [
+      {
+        "viewType": "apkPreview.editor",
+        "displayName": "APK 安装预览",
+        "selector": [
+          {
+            "filenamePattern": "*.apk"
+          },
+          {
+            "filenamePattern": "*.APK"
+          }
+        ],
+        "priority": "default"
+      }
     ],
-    "menus": { "explorer/context": [{ "command": "apkPreview.open", "when": "resourceExtname =~ /\\.[aA][pP][kK]$/", "group": "navigation" }] },
+    "commands": [
+      {
+        "command": "apkPreview.open",
+        "title": "APK Preview: 选择 APK 预览"
+      },
+      {
+        "command": "apkPreview.openUrl",
+        "title": "APK Preview: 从 URL 下载并预览"
+      },
+      {
+        "command": "apkPreview.logs",
+        "title": "APK Preview: 查看运行日志"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "apkPreview.open",
+          "when": "resourceExtname =~ /\\.[aA][pP][kK]$/",
+          "group": "navigation"
+        }
+      ]
+    },
     "configuration": {
       "title": "APK Preview",
       "properties": {
-        "apkPreview.acceleration": { "type": "string", "enum": ["auto", "software", "hardware"], "default": "auto", "description": "auto 自动检查硬件加速；缺少加速时使用较慢的纯软件模式。" },
-        "apkPreview.bootTimeoutSeconds": { "type": "number", "default": 900, "minimum": 60, "maximum": 3600, "description": "Android 首次启动超时（秒）。纯软件模式可能需要较长时间。" },
-        "apkPreview.frameIntervalMs": { "type": "number", "default": 500, "minimum": 200, "maximum": 5000, "description": "画面刷新间隔（毫秒）。实际帧率受截图和通信耗时影响。" },
-        "apkPreview.androidApi": { "type": "number", "default": 35, "enum": [30, 33, 34, 35, 36], "description": "自动下载的 Android 系统 API。切换 API 后会下载新的运行环境。" }
+        "apkPreview.acceleration": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "software",
+            "hardware"
+          ],
+          "default": "auto",
+          "description": "auto 自动检查硬件加速；缺少加速时使用较慢的纯软件模式。"
+        },
+        "apkPreview.bootTimeoutSeconds": {
+          "type": "number",
+          "default": 900,
+          "minimum": 60,
+          "maximum": 3600,
+          "description": "Android 首次启动超时（秒）。纯软件模式可能需要较长时间。"
+        },
+        "apkPreview.frameIntervalMs": {
+          "type": "number",
+          "default": 500,
+          "minimum": 200,
+          "maximum": 5000,
+          "description": "画面刷新间隔（毫秒）。实际帧率受截图和通信耗时影响。"
+        },
+        "apkPreview.androidApi": {
+          "type": "number",
+          "default": 35,
+          "enum": [
+            30,
+            33,
+            34,
+            35,
+            36
+          ],
+          "description": "自动下载的 Android 系统 API。切换 API 后会下载新的运行环境。"
+        }
       }
     }
   },
@@ -44,6 +122,14 @@
     "package": "node scripts/package.cjs",
     "release:version": "node scripts/version.cjs"
   },
-  "dependencies": { "@xmldom/xmldom": "0.9.12", "yauzl": "3.4.0" },
-  "devDependencies": { "@types/node": "20.19.43", "@types/vscode": "1.140.0", "@vscode/vsce": "3.3.2", "typescript": "5.9.3" }
+  "dependencies": {
+    "@xmldom/xmldom": "0.9.12",
+    "yauzl": "3.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "@types/vscode": "1.140.0",
+    "@vscode/vsce": "3.3.2",
+    "typescript": "5.9.3"
+  }
 }

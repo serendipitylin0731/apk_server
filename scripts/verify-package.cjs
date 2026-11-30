@@ -12,6 +12,8 @@ async function verify(file) {
       const stat = await fs.stat(path.join(base, filename));
       if (!stat.size) throw new Error(`安装包包含空文件：${filename}`);
     }
+    const packaged = JSON.parse(await fs.readFile(path.join(base, 'package.json'), 'utf8'));
+    if (packaged.version !== require('../package.json').version) throw new Error('安装包版本与源代码版本不一致。');
     const entry = path.join(base, 'dist', 'extension.js');
     const standalone = createRequire(entry);
     for (const name of ['yauzl', '@xmldom/xmldom']) {
