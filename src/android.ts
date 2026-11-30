@@ -6,6 +6,7 @@ import { acquireLock, delay } from './io';
 import { run } from './process';
 import { createAvd, RuntimePaths } from './provision';
 import { prepareSoftwareBoot } from './software-boot';
+import { prepareLinuxGuard } from './linux-guard';
 import { aborted, message, Mode, Progress } from './types';
 
 export interface AppInfo { packageName: string; activity: string; version: string; label: string }
@@ -35,6 +36,7 @@ export class AndroidSession {
   private control = Promise.resolve();
   private stopPromise?: Promise<void>;
   private booted = false;
+  private runtimeReady = false;
   private screenMode?: Mode;
   private selectedMode?: ExecutionMode;
   private activeAvd: string;
@@ -51,7 +53,14 @@ export class AndroidSession {
       ANDROID_SDK_HOME: path.dirname(runtime.androidHome) };
   }
   async start(apk: string, mode: Mode, progress: Progress, signal: AbortSignal, sha256?: string): Promise<AppInfo> {
-    const info = parseBadging((await run(this.runtime.aapt2, ['dump', 'badging', apk], { signal })).toString());
+    if (!this.runtimeReady) {
+      aborted(signal);
+      const temp = path.join(this.runtime.androidHome, 'temp'); await fs.mkdir(temp, { recursive: true });
+      this.env = { ...this.env, TEMP: temp, TMP: temp, TMPDIR: temp };
+      if (process.platform === 'linux') { this.env = await prepareLinuxGuard(this.runtime.emulator, this.env, signal); }
+      this.runtimeReady = true;
+    }
+    const info = parseBadging((await run(this.runtime.aapt2, ['dump', 'badging', apk], { signal, env: this.env })).toString());
     if (!this.booted) { await this.boot(progress, signal); }
     await this.setMode(mode, signal);
     return this.install(apk, info, progress, signal, sha256);
@@ -283,9 +292,16 @@ export class AndroidSession {
   private async stopEmulator(): Promise<void> {
     const child = this.process;
     if (child && child.exitCode === null && child.signalCode === null) {
-      const exitTimeout = this.quickBoot && this.booted ? 30_000 : 5000;
-      try { await this.adb(['emu', 'kill'], undefined, exitTimeout); } catch { await this.killEmulator(child); }
-      await this.waitForExit(child, exitTimeout);
+      if (process.platform === 'linux' && this.selectedMode === 'software') {
+        // SDK 37's TCG teardown can segfault after the guest has stopped.
+        // Flush the private guest, then terminate only this owned process.
+        if (this.booted) { await this.adb(['shell', 'sync'], undefined, 10_000).catch(error => this.log(message(error))); }
+        await this.killEmulator(child); await this.waitForExit(child, 5000);
+      } else {
+        const exitTimeout = this.quickBoot && this.booted ? 30_000 : 5000;
+        try { await this.adb(['emu', 'kill'], undefined, exitTimeout); } catch { await this.killEmulator(child); }
+        await this.waitForExit(child, exitTimeout);
+      }
       if (child.exitCode === null && child.signalCode === null) {
         await this.killEmulator(child);
         await this.waitForExit(child, 5000);

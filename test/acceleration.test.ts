@@ -9,6 +9,7 @@ import childProcess from 'node:child_process';
 import net from 'node:net';
 import { AndroidSession, AndroidOptions, isAccelerationFailure } from '../src/android';
 import * as softwareBoot from '../src/software-boot';
+import * as linuxGuard from '../src/linux-guard';
 
 interface Scenario { probeCode?: number; hardwareFailure?: string; softwareFailure?: number; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean; snapshotFailure?: boolean; nativeColdFallback?: boolean }
 async function fixture(t: TestContext, scenario: Scenario, acceleration: AndroidOptions['acceleration'] = 'auto', quickBoot?: boolean) {
@@ -17,6 +18,8 @@ async function fixture(t: TestContext, scenario: Scenario, acceleration: Android
   if (scenario.snapshotFailure || scenario.nativeColdFallback) { const snapshots = path.join(avdHome, 'preview.avd', 'snapshots', 'default_boot'); await fs.mkdir(snapshots, { recursive: true }); await fs.writeFile(path.join(snapshots, 'snapshot.pb'), 'fixture'); }
   const controller = new AbortController();
   const bootProfile = mock.method(softwareBoot, 'prepareSoftwareBoot', async () => undefined);
+  const guard = mock.method(linuxGuard, 'prepareLinuxGuard', async (_file: string, env: NodeJS.ProcessEnv) => env);
+  t.after(() => guard.mock.restore());
   class Child extends EventEmitter {
     pid = 12345;
     stdout = new PassThrough(); stderr = new PassThrough(); exitCode: number | null = null; signalCode: NodeJS.Signals | null = null;

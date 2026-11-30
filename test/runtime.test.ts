@@ -14,6 +14,7 @@ import { extractZip, safeZipPath } from '../src/zip';
 import { AndroidSession, parseBadging, profiles, shellQuote } from '../src/android';
 import { run } from '../src/process';
 import * as softwareBoot from '../src/software-boot';
+import * as linuxGuard from '../src/linux-guard';
 import { mockHttp, packageXml, repositoryXml, zip } from './helpers';
 
 test('repository selects stable packages and the right CPU / OS archive', () => {
@@ -113,6 +114,8 @@ test('child command execution supports cancellation, timeout, and nonzero exits'
   } finally { mocked.mock.restore(); }
 });
 test('Android session boots in software mode, installs, switches versions and handles input without rebooting', async t => {
+  const guard = mock.method(linuxGuard, 'prepareLinuxGuard', async (_file: string, env: NodeJS.ProcessEnv) => env);
+  t.after(() => guard.mock.restore());
   const bootProfile = mock.method(softwareBoot, 'prepareSoftwareBoot', async () => 'software-ramdisk.img');
   t.after(() => { bootProfile.mock.restore(); });
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-session-')); t.after(() => fs.rm(root, { recursive: true, force: true }));

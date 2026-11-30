@@ -5,3 +5,4 @@ import './download.test';
 import './runtime.test';
 import './acceleration.test';
 import './software-boot.test';
+import './linux-guard.test';

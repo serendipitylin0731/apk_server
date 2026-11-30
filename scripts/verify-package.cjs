@@ -2,13 +2,14 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
+const { createHash } = require('node:crypto');
 
 async function verify(file) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-preview-vsix-'));
   try {
     await require('../dist/zip').extractZip(file, directory);
     const base = path.join(directory, 'extension');
-    for (const filename of ['dist/extension.js', 'dist/software-boot.js', 'media/preview.js', 'media/preview.css', 'package.json', 'readme.md', 'changelog.md', 'docs/linux-startup.md']) {
+    for (const filename of ['dist/extension.js', 'dist/software-boot.js', 'dist/linux-guard.js', 'native/linux-x64/libapk-preview-nodump.so', 'native/linux-x64/no-crash-dump.c', 'media/preview.js', 'media/preview.css', 'package.json', 'readme.md', 'changelog.md', 'docs/linux-startup.md']) {
       const stat = await fs.stat(path.join(base, filename));
       if (!stat.size) throw new Error(`安装包包含空文件：${filename}`);
     }
@@ -22,6 +23,9 @@ async function verify(file) {
       standalone(name);
     }
     for (const name of ['./cache', './provision', './android']) standalone(name);
+    const guard = standalone('./linux-guard');
+    const library = await fs.readFile(path.join(base, 'native/linux-x64/libapk-preview-nodump.so'));
+    if (createHash('sha256').update(library).digest('hex') !== guard.linuxGuardSha256) throw new Error('Linux 运行保护文件校验失败。');
     console.log('VSIX 校验通过：入口、页面资源、发布文档及独立运行依赖齐全。');
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 }

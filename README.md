@@ -17,6 +17,8 @@
 
 所有运行时依赖均由插件从 `dl.google.com` 的 Android 官方仓库下载，不使用收费云服务，也不上传 APK。采用独立 AVD 和独立 ADB 服务端口，不安装到已有模拟器或手机。关闭预览页或停用插件时关闭它创建的 Android 进程；Linux 硬件模式默认先保存设备快照，供下次恢复。
 
+Linux 原生工具使用插件自带的进程级禁转储保护，避免 WSL 将大型模拟器内存转储写入宿主 C 盘；临时目录也设置在运行环境内。保护库不需要用户安装编译器，不修改全局内核或 WSL 配置。WSL 和 Windows 的系统交换文件仍由系统设置管理。
+
 - 支持的目标平台：Windows 10 / 11 x64、Linux x64、macOS Intel 和 Apple Silicon。Windows 与 Linux 纳入自动回归和打包检查；macOS 尚未进行实机验收。
 - 默认 Android 15 / API 35、Google APIs 镜像；可以在设置中调整 API。API 过低或 CPU ABI 不匹配的 APK 会返回 Android 的实际安装错误。
 - 首次下载通常为数 GiB，以页面显示的官方仓库大小为准；至少预留 10 GiB 磁盘空间，建议主机有 8 GiB 或以上内存。Android 镜像和虚拟设备位于 `.apk_server/runtime/`，不占用 5 个 APK 的名额。
