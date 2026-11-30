@@ -123,8 +123,8 @@ export class AndroidSession {
     const profile = profiles[mode];
     await this.adb(['shell', 'wm', 'size', profile.size], signal);
     await this.adb(['shell', 'wm', 'density', profile.density], signal);
-    await this.adb(['shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0'], signal);
-    await this.adb(['shell', 'settings', 'put', 'system', 'user_rotation', profile.rotation], signal);
+    const rotationCommand = this.runtime.api <= 30 ? 'set-user-rotation' : 'user-rotation';
+    await this.adb(['shell', 'wm', rotationCommand, 'lock', profile.rotation], signal);
     await delay(400, signal);
   }
   async frame(): Promise<Buffer> {

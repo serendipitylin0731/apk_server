@@ -147,6 +147,10 @@ test('Android session boots in software mode, installs, switches versions and ha
   assert.ok(messages.some(text => text.includes('等待应用窗口')), 'a slow launch must wait for the app window instead of failing immediately');
   assert.ok(commands.some(args => args.includes('dumpsys') && args.includes('window')));
   assert.ok(commands.some(args => args.includes('density') && args.includes('240')));
+  assert.ok(commands.some(args => args.includes('user-rotation') && args.includes('lock') && args.at(-1) === '1'));
+  runtime.api = 30;
+  await session.setMode('phone');
+  assert.ok(commands.some(args => args.includes('set-user-rotation') && args.includes('lock') && args.at(-1) === '0'));
   assert.ok(commands.some(args => args.includes(shellQuote("$(id)'"))));
   assert.ok(commands.filter(args => args.includes('fixture-adb')).every(args => args[1] === '-P'));
   await session.stop(); assert.equal(emulator?.exitCode, 0);
