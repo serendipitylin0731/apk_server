@@ -40,7 +40,7 @@ export function checkHeadroom(available: number, pressure: string, starting: boo
   if (available < needed) {
     throw refused(`当前有效可用内存 ${(available / gib).toFixed(2)} GiB，${starting ? '启动需要至少 6 GiB' : '低于运行保护线 1.5 GiB，正在结束本次预览'}。`);
   }
-  if (Number(full) >= 2) { throw refused('Linux 内存持续阻塞，已暂停本次预览。'); }
+  if (Number(full) >= 2) { throw refused(`Linux 内存持续阻塞（最近 10 秒 full avg10 为 ${full}%）。请在压力下降后手动加载。`); }
 }
 
 // A WSL VM or an ancestor cgroup can have a lower ceiling than host RAM.

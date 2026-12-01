@@ -18,6 +18,22 @@ const baseline = version === '0.4.1';
 const noOp = { dispose() {} };
 const file = (fsPath) => ({ scheme: 'file', fsPath, path: fsPath, toString: () => 'file://' + fsPath });
 
+// Saving a large snapshot can leave recent Linux pressure averages elevated.
+// Model a new manual request only after the configured admission check passes.
+async function waitForMemoryAdmission() {
+  if (process.env.WSL_DISTRO_NAME !== 'ci-guard-check') return;
+  const { checkWslAdmission } = require(path.join(project, 'dist/wsl-memory'));
+  const started = Date.now();
+  for (;;) {
+    try { checkWslAdmission(); return; }
+    catch (error) {
+      if (Date.now() - started >= 90000 || !/Linux 内存持续阻塞/.test(error.message)) throw error;
+      console.log('Waiting for pressure to subside before requesting another preview:', error.message);
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  }
+}
+
 async function protectedDeviceMemory() {
   const unit = 'apk-preview-emulator.service';
   const group = execFileSync('systemctl', ['--user', 'show', unit, '-p', 'ControlGroup', '--value'], { encoding: 'utf8' }).trim();
@@ -346,6 +362,7 @@ async function main() {
       pink = [255, 0, 102],
       orange = [255, 170, 0];
     await open(sources[0]);
+    await waitForMemoryAdmission();
     const start = performance.now();
     await page.locator('#load').click();
     await color(blue, 240000);
@@ -430,6 +447,7 @@ async function main() {
     messages.length = 0;
     activate();
     await open(sources[0]);
+    await waitForMemoryAdmission();
     const reopenAt = performance.now();
     await page.locator('#load').click();
     await color([blue, green, pink, orange], 120000);
