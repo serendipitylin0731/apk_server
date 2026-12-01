@@ -34,7 +34,7 @@ async function main() {
     res.setHeader('content-type', req.url.endsWith('.js') ? 'application/javascript' : 'text/css');
     res.end(await fs.readFile(path.join(project, req.url.slice(1))));
   });
-  const result = { baseline, version };
+  const result = { baseline, version, interactionFrames: 0 };
   const folders = ['first', 'second'].map((name) => path.join(work, name));
   const sources = folders.map((dir) => path.join(dir, 'probe.apk'));
   for (const [i, dir] of folders.entries()) {
@@ -132,8 +132,11 @@ async function main() {
           postMessage: async (msg) => {
             if (page.url() !== origin + '/') return false;
             // Playwright's JSON bridge stands in for VS Code's ArrayBuffer transfer.
-            if (msg.bytes instanceof ArrayBuffer)
-              msg = { ...msg, bytes: undefined, fixtureBytes: Buffer.from(msg.bytes).toString('base64') };
+            if (msg.bytes instanceof ArrayBuffer) {
+              const bytes = Buffer.from(msg.bytes);
+              if (bytes.readUInt32BE(16) !== msg.width) result.interactionFrames++;
+              msg = { ...msg, bytes: undefined, fixtureBytes: bytes.toString('base64') };
+            }
             await page.evaluate((m) => {
               if (m.fixtureBytes) {
                 m.bytes = Uint8Array.from(atob(m.fixtureBytes), (c) => c.charCodeAt(0)).buffer;

@@ -271,18 +271,19 @@ export class AndroidSession {
     if (this.stream) { this.stream.touch(); return; }
     const scale = Math.min(1, 720 / Math.max(width, height));
     const w = Math.max(2, 2 * Math.round(width * scale / 2)), h = Math.max(2, 2 * Math.round(height * scale / 2));
-    const args = ['-P', String(this.serverPort), '-s', this.serial, 'exec-out', 'screenrecord',
+    const args = ['-P', String(this.serverPort), '-s', this.serial, 'shell', '-T', 'screenrecord',
       '--size', w + 'x' + h, '--output-format=raw-frames', '--time-limit', '15', '-'];
     const child = spawn(this.runtime.adb, args, { env: this.env, windowsHide: true, stdio: 'pipe' });
     child.stdin.end();
-    this.stream = new DisplayStream(w, h, child, notify, available => {
+    this.stream = new DisplayStream(w, h, child, notify, (available, paused) => {
       this.stream = undefined;
-      if (!available) { this.canStream = false; }
+      if (paused) { return; }
+      if (!available) { this.canStream = false; this.log('此设备的交互画面流不可用，继续使用 Android 截图。'); }
       notify();
     });
   }
   get displayStream(): DisplayStream | undefined { return this.stream; }
-  stopDisplayStream(): void { this.stream?.stop(); }
+  stopDisplayStream(): void { this.stream?.stop(true); }
   async frame(): Promise<Buffer> {
     const png = await this.adb(['exec-out', 'screencap', '-p'], this.captureController.signal, this.selectedMode === 'software' ? 60_000 : 15_000);
     if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) { throw new Error('Android 返回了无效的截图。'); }

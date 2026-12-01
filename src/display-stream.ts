@@ -11,7 +11,7 @@ export class DisplayStream {
   private expiry?: NodeJS.Timeout;
   private startup: NodeJS.Timeout;
   constructor(readonly width: number, readonly height: number, private readonly child: ChildProcessWithoutNullStreams,
-    onFrame: () => void, private readonly onClose: (available: boolean) => void) {
+    onFrame: () => void, private readonly onClose: (available: boolean, paused: boolean) => void) {
     this.partial = Buffer.allocUnsafe(width * height * 3);
     this.startup = setTimeout(() => this.stop(), 1400);
     this.touch();
@@ -37,9 +37,9 @@ export class DisplayStream {
   touch(): void {
     clearTimeout(this.expiry); this.expiry = setTimeout(() => this.stop(), 1300);
   }
-  stop(): void {
+  stop(paused = false): void {
     if (this.closed) { return; }
     this.closed = true; clearTimeout(this.startup); clearTimeout(this.expiry);
-    this.latest = undefined; this.child.kill(); this.onClose(this.received);
+    this.latest = undefined; this.child.kill(); this.onClose(this.received, paused);
   }
 }
