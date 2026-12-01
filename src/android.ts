@@ -114,7 +114,7 @@ export class AndroidSession {
   private async launchWithRecovery(software: boolean, progress: Progress, signal: AbortSignal): Promise<void> {
     const snapshot = path.join(this.runtime.avdHome, `${this.activeAvd}.avd`, 'snapshots', 'default_boot', 'snapshot.pb');
     const restoring = this.quickBoot && await fs.stat(snapshot).then(stat => stat.isFile(), () => false);
-    try { await this.launch(software, progress, signal, false, restoring); }
+    try { await this.launch(software, progress, signal, !restoring, restoring); }
     catch (error) {
       aborted(signal);
       if (!restoring || isAccelerationFailure(this.diagnostics)) { throw error; }

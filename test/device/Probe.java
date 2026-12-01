@@ -11,8 +11,6 @@ public final class Probe extends Activity {
     private int clicks;
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
-            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         View target = new View(this);

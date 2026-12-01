@@ -13,6 +13,8 @@ jobs:
       LD_PRELOAD: ${{ github.workspace }}/native/linux-x64/libapk-preview-nodump.so
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
         env:
           LD_PRELOAD: ''
       - uses: actions/setup-node@v4
@@ -28,3 +30,12 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright-core@1.55.0
       - name: Exercise the preview in Chromium
         run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"
+      - name: Compare the previous release on the same runner
+        shell: bash
+        run: |
+          previous=$(git describe --tags --abbrev=0 HEAD^)
+          mkdir "$RUNNER_TEMP/baseline"
+          git archive "$previous" | tar -x -C "$RUNNER_TEMP/baseline"
+          ln -s "$GITHUB_WORKSPACE/node_modules" "$RUNNER_TEMP/baseline/node_modules"
+          (cd "$RUNNER_TEMP/baseline" && npm run compile)
+          PREVIEW_PROJECT="$RUNNER_TEMP/baseline" NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"
