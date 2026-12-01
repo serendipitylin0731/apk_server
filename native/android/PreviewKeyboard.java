@@ -24,8 +24,8 @@ public final class PreviewKeyboard extends InputMethodService {
     @Override public boolean onEvaluateInputViewShown() { return false; }
     @Override public boolean onEvaluateFullscreenMode() { return false; }
 
-    // The receiver and IME callbacks run on the same main thread. Only the
-    // privileged shell can call this component on the plugin's emulator.
+    // The receiver and IME callbacks run on the same main thread. The caller
+    // must hold the privileged DUMP permission granted to adb shell.
     public static final class CommitReceiver extends BroadcastReceiver {
         @Override public void onReceive(Context context, Intent intent) {
             if (active == null || !active.getCurrentInputStarted()) {
