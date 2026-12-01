@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          sdkmanager --install 'emulator' 'build-tools;35.0.0' 'platforms;android-35' 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'emulator' 'build-tools;35.0.0' 'platforms;android-35' 'system-images;android-35;google_apis;x86_64'
           bash test/device/build.sh "$RUNNER_TEMP/probe"
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright-core@1.55.0
       - name: Exercise the preview in Chromium
