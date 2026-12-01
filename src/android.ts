@@ -533,7 +533,11 @@ export class AndroidSession {
     this.nativeTouch = undefined; this.nativeTouchFailed = false; this.nativeFrameFailed = false;
     const child = this.process;
     if (child && child.exitCode === null && child.signalCode === null) {
-      if (process.platform === 'linux' && this.selectedMode === 'software') {
+      if (isWslHost() && !this.booted) {
+        // A rejected or pending launch has never proved ownership of the ADB
+        // serial. Close only its private supervision pipe.
+        await this.killEmulator(child); await this.waitForExit(child, 5000);
+      } else if (process.platform === 'linux' && this.selectedMode === 'software') {
         // SDK 37's TCG teardown can segfault after the guest has stopped.
         // Flush the private guest, then terminate only this owned process.
         if (this.booted) { await this.adb(['shell', 'sync'], undefined, 10_000).catch(error => this.log(message(error))); }

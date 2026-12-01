@@ -2,6 +2,7 @@
 // device. Only the VS Code host API and its message transport are substituted.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const { execFileSync } = require('node:child_process');
 const http = require('node:http');
 const path = require('node:path');
 const os = require('node:os');
@@ -16,6 +17,19 @@ const apk = path.resolve(process.argv[2]);
 const baseline = version === '0.4.1';
 const noOp = { dispose() {} };
 const file = (fsPath) => ({ scheme: 'file', fsPath, path: fsPath, toString: () => 'file://' + fsPath });
+
+async function protectedDeviceMemory() {
+  const unit = 'apk-preview-emulator.service';
+  const group = execFileSync('systemctl', ['--user', 'show', unit, '-p', 'ControlGroup', '--value'], { encoding: 'utf8' }).trim();
+  assert.equal(path.basename(group), unit);
+  const read = name => fs.readFile(path.join('/sys/fs/cgroup', group, name), 'utf8');
+  const pids = (await read('cgroup.procs')).trim().split(/\s+/);
+  const names = await Promise.all(pids.map(pid => fs.readFile('/proc/' + pid + '/comm', 'utf8').catch(() => '')));
+  assert.ok(names.some(name => name.startsWith('qemu-system')), 'the live Android QEMU must belong to the limited service');
+  assert.equal(Number(await read('memory.max')), 4 * 1024 ** 3);
+  assert.equal(Number(await read('memory.swap.current')), 0);
+  return Math.ceil(Number(await read('memory.peak')) / 1024 ** 2);
+}
 
 async function exercisePreviewSize(page) {
   await page.locator('header img.logo').evaluate(img => img.decode());
@@ -410,6 +424,7 @@ async function main() {
       });
       await color([orange, blue, green, pink]);
     }
+    if (process.env.WSL_DISTRO_NAME === 'ci-guard-check') result.coldGroupPeakMiB = await protectedDeviceMemory();
     await extension.deactivate();
     await page.goto('about:blank');
     messages.length = 0;
@@ -424,6 +439,7 @@ async function main() {
       result.wheelOffsetsDownDownUpUpPx = await exerciseDesktopInput(page, color, origin, preview.session, result);
       result.directInput = ['typing', 'Chinese IME', 'paste', 'cursor', 'backspace', 'delete', 'enter'];
     }
+    if (process.env.WSL_DISTRO_NAME === 'ci-guard-check') result.reopenGroupPeakMiB = await protectedDeviceMemory();
     console.log('DEVICE_RESULT', JSON.stringify(result));
     if (process.env.GITHUB_STEP_SUMMARY)
       await fs.appendFile(
