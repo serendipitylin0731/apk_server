@@ -19,7 +19,7 @@ function refused(detail: string): Error { return new Error(`WSL 预览内存保�
 function ownGroup(): string {
   const name = /^0::(\/[^\n]*)$/m.exec(read('/proc/self/cgroup'))?.[1];
   if (!name || name.split('/').includes('..')) { throw refused('无法确定 cgroup v2 路径。'); }
-  return path.join(root, name);
+  return path.resolve(root, '.' + name);
 }
 
 export function availableBytes(meminfo: string): number {
@@ -45,18 +45,35 @@ export function checkHeadroom(available: number, pressure: string, starting: boo
 
 // A WSL VM or an ancestor cgroup can have a lower ceiling than host RAM.
 // In the service skip its own intentionally small budget, but include its parents.
-function memoryCheck(groups: string[], starting: boolean): void {
-  let available = availableBytes(read('/proc/meminfo'));
+export function effectiveAvailable(groups: string[], physical: number, readControl = read): number {
+  let available = physical;
   const seen = new Set<string>();
   for (let group of groups) {
-    while (group !== root && !seen.has(group)) {
-      if (!group.startsWith(root + '/')) { throw refused('无法验证 cgroup 层级。'); }
+    while (!seen.has(group)) {
+      if (group !== root && !group.startsWith(root + '/')) { throw refused('无法验证 cgroup 层级。'); }
       seen.add(group);
-      const max = read(path.join(group, 'memory.max'));
-      if (max !== 'max') { available = Math.min(available, Math.max(0, bytes(max) - bytes(read(path.join(group, 'memory.current'))))); }
+      let max: string;
+      try { max = readControl(path.join(group, 'memory.max')); }
+      catch (error) {
+        // A real hierarchy root omits memory.max. A namespace rooted at a
+        // bounded cgroup exposes the controller files at the mount itself.
+        if (group === root && (error as NodeJS.ErrnoException).code === 'ENOENT') { break; }
+        throw error;
+      }
+      const limits = [max, readControl(path.join(group, 'memory.high'))].filter(value => value !== 'max').map(bytes);
+      if (limits.length) {
+        const remaining = Math.min(...limits) - bytes(readControl(path.join(group, 'memory.current')));
+        available = Math.min(available, Math.max(0, remaining));
+      }
+      if (group === root) { break; }
       group = path.dirname(group);
     }
   }
+  return available;
+}
+
+function memoryCheck(groups: string[], starting: boolean): void {
+  const available = effectiveAvailable(groups, availableBytes(read('/proc/meminfo')));
   checkHeadroom(available, read('/proc/pressure/memory'), starting);
 }
 

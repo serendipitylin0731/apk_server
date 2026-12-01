@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { availableBytes, checkHeadroom } from '../src/wsl-memory';
+import { availableBytes, checkHeadroom, effectiveAvailable } from '../src/wsl-memory';
 
 const gib = 1024 ** 3;
 const idle = 'some avg10=4.00 avg60=0.0\nfull avg10=0.00 avg60=0.00';
@@ -17,4 +17,23 @@ test('WSL runtime stops on low headroom, sustained stalls or unreadable telemetr
     assert.throws(() => checkHeadroom(8 * gib, 'full avg10=2.00 avg60=1.00', starting), /内存持续阻塞/);
     assert.throws(() => checkHeadroom(8 * gib, 'some avg10=0.00', starting), /无法读取/);
   }
+});
+
+test('WSL respects ancestor high limits and a bounded cgroup namespace root', () => {
+  const root = '/sys/fs/cgroup';
+  const files = new Map([
+    [root + '/memory.max', String(7 * gib)], [root + '/memory.high', 'max'], [root + '/memory.current', String(2 * gib)],
+    [root + '/task/memory.max', 'max'], [root + '/task/memory.high', String(4 * gib)], [root + '/task/memory.current', String(2 * gib)]
+  ]);
+  const read = (file: string) => {
+    const value = files.get(file);
+    if (!value) { throw Object.assign(new Error('missing controller file'), { code: 'ENOENT' }); }
+    return value;
+  };
+  assert.equal(effectiveAvailable([root], 12 * gib, read), 5 * gib);
+  assert.equal(effectiveAvailable([root + '/task'], 12 * gib, read), 2 * gib);
+  files.delete(root + '/memory.max');
+  assert.equal(effectiveAvailable([root], 12 * gib, read), 12 * gib);
+  files.delete(root + '/task/memory.max');
+  assert.throws(() => effectiveAvailable([root + '/task'], 12 * gib, read));
 });
