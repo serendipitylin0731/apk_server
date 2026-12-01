@@ -1,7 +1,7 @@
 name: Validate extension
 on:
   push:
-    branches: [main]
+    branches: [main, verify/wsl-memory]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -23,6 +23,8 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+        env:
+          LD_PRELOAD: ${{ github.workspace }}/native/linux-x64/libapk-preview-nodump.so
       - run: npm run package
 
   windows-compatibility:

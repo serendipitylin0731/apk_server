@@ -170,7 +170,19 @@ class Preview implements vscode.Disposable {
           const sessionKey = JSON.stringify([runtime.sdk, runtime.avdHome, runtime.api, runtime.aapt2, config.get('acceleration'), config.get('bootTimeoutSeconds'), config.get('quickBoot')]);
           if (this.session && this.sessionKey !== sessionKey) { await this.session.stop(); this.session = undefined; }
           if (!this.session) {
-            this.session = new AndroidSession(runtime, { acceleration: config.get('acceleration', 'auto'), bootTimeoutSeconds: config.get('bootTimeoutSeconds', 900), quickBoot: config.get('quickBoot', true) }, line => this.output.appendLine(line));
+            const session: AndroidSession = new AndroidSession(runtime, { acceleration: config.get('acceleration', 'auto'), bootTimeoutSeconds: config.get('bootTimeoutSeconds', 900), quickBoot: config.get('quickBoot', true) }, line => this.output.appendLine(line), error => {
+              if (this.session !== session) { return; }
+              this.ready = false;
+              this.error = error.message;
+              this.output.appendLine(error.message);
+              this.pauseFrames();
+              this.abort?.abort(error);
+              void this.state();
+              this.enqueue(async () => {
+                if (this.session === session) { await session.stop(); this.session = undefined; }
+              });
+            });
+            this.session = session;
             this.sessionKey = sessionKey;
           }
           // Both operations start only after an explicit load. The APK can be

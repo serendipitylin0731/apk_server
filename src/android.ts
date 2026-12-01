@@ -1,6 +1,5 @@
 import { ChildProcess, spawn } from 'node:child_process';
 import * as net from 'node:net';
-import { release } from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { acquireLock, delay } from './io';
@@ -13,7 +12,7 @@ import { prepareSoftwareBoot } from './software-boot';
 import { prepareLinuxGuard } from './linux-guard';
 import { aborted, message, Mode, Progress } from './types';
 
-const isWsl = process.platform === 'linux' && /microsoft/i.test(release());
+import { checkWslAdmission, inWsl as isWsl, spawnLimitedEmulator } from './wsl-memory';
 
 export interface AppInfo { packageName: string; activity: string; version: string; label: string }
 export interface AndroidOptions { acceleration: 'auto' | 'software' | 'hardware'; bootTimeoutSeconds: number; quickBoot?: boolean }
@@ -54,6 +53,7 @@ export class AndroidSession {
   private touchDown = false;
   private keyboard?: GuestKeyboard;
   private booted = false;
+  private stoppingDevice = false;
   private restoredSnapshot = false;
   private skipSnapshots = false;
   private runtimeReady = false;
@@ -62,12 +62,13 @@ export class AndroidSession {
   private activeAvd: string;
   private releaseLock?: () => Promise<void>;
   get executionMode(): ExecutionMode | undefined { return this.selectedMode; }
-  get canRecoverDisplay(): boolean { return this.restoredSnapshot; }
+  get canRecoverDisplay(): boolean { return this.restoredSnapshot && !isWsl; }
   // SDK 37's TCG snapshots fail RAM-state validation even after a full boot.
   // Only enable snapshots for the hardware path validated on Linux.
   private get quickBoot(): boolean { return process.platform === 'linux' && this.selectedMode === 'hardware' && this.options.quickBoot !== false && !this.skipSnapshots; }
   private get displayRecoveryFile(): string { return path.join(this.runtime.avdHome, `${this.activeAvd}.avd`, 'apk-preview-display-recovery'); }
-  constructor(private readonly runtime: RuntimePaths, private readonly options: AndroidOptions, private readonly log: (line: string) => void) {
+  constructor(private readonly runtime: RuntimePaths, private readonly options: AndroidOptions, private readonly log: (line: string) => void,
+    private readonly onUnexpectedStop?: (error: Error) => void) {
     this.activeAvd = runtime.avd;
     this.env = { ...process.env, ANDROID_HOME: runtime.sdk, ANDROID_SDK_ROOT: runtime.sdk, ANDROID_AVD_HOME: runtime.avdHome,
       ANDROID_USER_HOME: runtime.androidHome, ANDROID_EMULATOR_HOME: runtime.androidHome,
@@ -80,6 +81,7 @@ export class AndroidSession {
     return this.install(apk, info, progress, signal, sha256);
   }
   async prepareDevice(mode: Mode, progress: Progress, signal: AbortSignal): Promise<void> {
+    if (isWsl && !this.booted) { checkWslAdmission(); }
     if (!this.runtimeReady) {
       aborted(signal);
       const temp = path.join(this.runtime.androidHome, 'temp'); await fs.mkdir(temp, { recursive: true });
@@ -113,7 +115,7 @@ export class AndroidSession {
     try { await this.launchWithRecovery(software, progress, signal); }
     catch (error) {
       aborted(signal);
-      if (software || this.options.acceleration !== 'auto' || !isAccelerationFailure(this.diagnostics)) { throw error; }
+      if (isWsl || software || this.options.acceleration !== 'auto' || !isAccelerationFailure(this.diagnostics)) { throw error; }
       this.log(`硬件加速启动失败，正在切换软件兼容模式：${message(error)}`);
       progress('硬件加速暂不可用，自动切换软件兼容模式');
       // Keep the old lease until the process has stopped, then use a separate
@@ -152,7 +154,7 @@ export class AndroidSession {
     try { await this.launch(software, progress, signal, !restoring, restoring); }
     catch (error) {
       aborted(signal);
-      if (!restoring || isAccelerationFailure(this.diagnostics)) { throw error; }
+      if (isWsl || !restoring || isAccelerationFailure(this.diagnostics)) { throw error; }
       this.log(`设备快照启动失败，改为冷启动：${message(error)}`);
       progress('设备快照暂不可用，正在重新启动 Android');
       await this.stopEmulator();
@@ -161,6 +163,8 @@ export class AndroidSession {
   }
   private async launch(software: boolean, progress: Progress, signal: AbortSignal, cold = false, restoring = false): Promise<void> {
     aborted(signal);
+    if (isWsl) { checkWslAdmission(); }
+    this.stoppingDevice = false;
     this.diagnostics = '';
     this.selectedMode = software ? 'software' : 'hardware';
     this.serverPort = await this.freePort();
@@ -189,7 +193,16 @@ export class AndroidSession {
     progress(restoring ? '正在恢复 Android 设备快照' : software ? '正在启动 Android（软件兼容模式，首次启动较慢）' : '正在启动 Android（硬件加速）');
     await run(this.runtime.adb, ['-P', String(this.serverPort), 'start-server'], { env: this.env, signal });
     aborted(signal);
-    this.process = spawn(this.runtime.emulator, args, { env: this.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    this.process = isWsl ? spawnLimitedEmulator(this.runtime.emulator, args, this.env)
+      : spawn(this.runtime.emulator, args, { env: this.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    if (isWsl) {
+      const owned = this.process;
+      owned.once('close', () => {
+        if (this.process === owned && this.booted && !this.stoppingDevice) {
+          this.onUnexpectedStop?.(this.protectedExit());
+        }
+      });
+    }
     let spawnError: Error | undefined;
     this.process.on('error', error => { spawnError = error; });
     const output = (chunk: Buffer) => { const line = chunk.toString(); this.diagnostics = (this.diagnostics + line).slice(-12_000); this.log(line); };
@@ -203,8 +216,9 @@ export class AndroidSession {
     };
     while (true) {
       aborted(signal);
-      if (spawnError) { throw spawnError; }
+      if (spawnError) { throw isWsl ? this.protectedExit(spawnError.message) : spawnError; }
       if (this.process.exitCode !== null || this.process.signalCode !== null) {
+        if (isWsl) { throw this.protectedExit(); }
         const code = this.process.exitCode;
         const exit = code === null ? this.process.signalCode : process.platform === 'win32' ? `0x${(code >>> 0).toString(16).toUpperCase()}` : String(code);
         const detail = software ? '当前主机的 Android 软件兼容模式未能启动。可重试 auto 使用已有的系统加速；软件模式是上游实验能力，部分主机不支持。' : '';
@@ -243,6 +257,13 @@ export class AndroidSession {
       this.display = await EmulatorDisplay.connect(this.displayDir, grpcPort).catch(() => undefined);
       this.log(this.display ? '已连接模拟器显示服务。' : '模拟器显示服务不可用，使用 ADB 显示。');
     }
+  }
+  private protectedExit(detail = this.diagnostics): Error {
+    const cause = detail.match(/WSL 预览内存保护：[^\r\n]+/g)?.at(-1);
+    if (cause) { return new Error(cause); }
+    if (/already (?:exists|loaded)|already has a fragment/i.test(detail)) { return new Error('WSL 已有 APK 预览占用模拟器，请关闭该预览后再试。'); }
+    if (/out.of.memory|oom.kill|status=9\/KILL|SIGKILL/i.test(detail)) { return new Error('WSL 受保护的模拟器已被终止。请检查内存余量后手动重试。'); }
+    return new Error(`WSL 受保护的模拟器未能继续运行。请检查 systemd 用户服务及内存余量后手动重试。\n${detail.trim()}`);
   }
   private async installed(packageName: string, sha256: string | undefined, signal: AbortSignal): Promise<boolean> {
     if (!sha256 || !/^[a-f0-9]{64}$/.test(sha256)) { return false; }
@@ -503,6 +524,7 @@ export class AndroidSession {
     await this.releaseLock?.(); this.releaseLock = undefined;
   }
   private async stopEmulator(): Promise<void> {
+    this.stoppingDevice = true;
     await this.control;
     await this.keyboard?.release().catch(error => this.log(message(error)));
     this.keyboard = undefined;
@@ -547,6 +569,7 @@ export class AndroidSession {
   }
   private async killEmulator(child: ChildProcess): Promise<void> {
     if (child.exitCode !== null || child.signalCode !== null) { return; }
+    if (isWsl) { child.stdin?.end(); return; }
     if (process.platform === 'win32' && child.pid) {
       const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
       await run(taskkill, ['/PID', String(child.pid), '/T', '/F'], { timeout: 5000 }).catch(error => this.log(message(error)));

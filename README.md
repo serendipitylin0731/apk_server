@@ -17,6 +17,12 @@
 
 APK 被其他编辑器打开时，选择 **重新打开编辑器的方式… → APK 安装预览**。取消准备后，可在命令面板执行 **APK Preview: 准备 Android 运行环境**。加载失败可执行 **APK Preview: 查看运行日志**。
 
+### 在共享 WSL 中预览
+
+点击 **加载预览** 时，WSL 需要启用 systemd 用户服务和 cgroup v2 内存控制，并有至少 **6 GiB 当前可用内存**。其中模拟器及其子进程最多使用 **4 GiB**，不能使用交换空间。同一 WSL 用户一次只能运行一个插件模拟器。
+
+运行中若有效可用内存低于 **1.5 GiB**，或系统出现持续内存阻塞，插件会结束本次预览。保护不可用、已有模拟器或内存不足时，预览页会显示原因。等其他任务完成后可以手动重新加载。
+
 ## 设置
 
 在 VS Code 设置中搜索 `apkPreview`。
@@ -25,7 +31,7 @@ APK 被其他编辑器打开时，选择 **重新打开编辑器的方式… →
 | --- | --- | --- |
 | `apkPreview.runtimeDirectory` | 留空 | 缺少组件时选择目录并跨项目记住；也可预先填写下载目录的绝对路径 |
 | `apkPreview.acceleration` | `auto` | 自动检测加速；`hardware` 强制硬件加速，`software` 使用实验性纯软件模式 |
-| `apkPreview.quickBoot` | `true` | Linux 硬件模式保存和恢复快照。持续截图失败时自动改用冷启动 |
+| `apkPreview.quickBoot` | `true` | Linux 硬件模式保存和恢复快照。持续截图失败时自动改用冷启动，WSL 需手动重试 |
 | `apkPreview.androidApi` | `35` | Android 系统 API，支持 `30 / 33 / 34 / 35 / 36`；首次选用其他 API 需准备对应环境 |
 | `apkPreview.bootTimeoutSeconds` | `900` | 等待 Android 开机的最长时间，单位：秒 |
 | `apkPreview.frameIntervalMs` | `500` | 空闲时两次截图之间的等待时间（毫秒），触控后会立即刷新 |

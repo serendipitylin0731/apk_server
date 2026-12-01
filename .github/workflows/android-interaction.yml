@@ -2,7 +2,7 @@ name: Android interaction check
 on:
   workflow_dispatch:
   push:
-    branches: [verify/android-interaction]
+    branches: [verify/android-interaction, verify/wsl-memory]
 permissions:
   contents: read
 jobs:
@@ -21,6 +21,15 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci && npm run compile
+      - name: Verify WSL memory containment on an isolated Linux kernel
+        if: github.ref_name == 'verify/wsl-memory'
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          node test/device/memory-guard.cjs
       - name: Prepare the Android 15 device and gesture probe
         shell: bash
         run: |
@@ -31,8 +40,11 @@ jobs:
           bash test/device/build.sh "$RUNNER_TEMP/probe"
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright-core@1.55.0
       - name: Exercise the preview in Chromium
+        env:
+          WSL_DISTRO_NAME: ${{ github.ref_name == 'verify/wsl-memory' && 'ci-guard-check' || '' }}
         run: sg kvm -c 'export LD_PRELOAD="$GITHUB_WORKSPACE/native/linux-x64/libapk-preview-nodump.so"; NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"'
       - name: Compare the previous release on the same runner
+        if: github.ref_name != 'verify/wsl-memory'
         shell: bash
         run: |
           previous=$(git describe --tags --abbrev=0 HEAD^)
