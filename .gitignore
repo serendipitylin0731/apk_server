@@ -3,6 +3,8 @@ dist/
 .test-out/
 .apk_server/
 *.vsix
+*.apk
+!native/android/keyboard.apk
 *.vsix.sha256
 /release/
 *.bundle

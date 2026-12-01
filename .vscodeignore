@@ -11,6 +11,8 @@ node_modules/@vscode/vsce/**
 package-lock.json
 .apk_server/**
 *.vsix
+**/*.apk
+!native/android/keyboard.apk
 release/**
 scripts/**
 .github/**

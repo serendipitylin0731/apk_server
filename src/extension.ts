@@ -117,7 +117,7 @@ class Preview implements vscode.Disposable {
         if (this.ready && !this.busy && data.action && typeof data.action === 'object') {
           const session = this.session;
           const action = data.action as Parameters<AndroidSession['input']>[0];
-          if (action.type === 'wheel' || (action.type === 'pointer' && action.phase !== 'cancel')) {
+          if (action.type !== 'releaseKeyboard' && action.phase !== 'cancel') {
             session?.startDisplayStream(this.dimensions.width, this.dimensions.height, () => this.requestFrame());
           }
           await session?.input(action, this.dimensions);
@@ -246,7 +246,7 @@ class Preview implements vscode.Disposable {
       const rgb = stream?.take();
       if (stream && !rgb) { return; }
       const first = this.firstFrame; this.firstFrame = undefined;
-      const png = stream && rgb ? await encodeRgb(rgb, stream.width, stream.height) : first ?? await session.frame(this.frameAbort.signal);
+      const png = stream && rgb ? stream.format === 'png' ? rgb : await encodeRgb(rgb, stream.width, stream.height) : first ?? await session.frame(this.frameAbort.signal);
       if (stream !== session.displayStream) { return; }
       if (this.generation !== generation || this.panel !== panel) { return; }
       this.captureFailures = 0;
@@ -257,6 +257,7 @@ class Preview implements vscode.Disposable {
         this.previousFrame = png;
         if (this.warmDisplay) {
           this.warmDisplay = false;
+          session.warmKeyboard();
           session.startDisplayStream(this.dimensions.width, this.dimensions.height, () => this.requestFrame());
         }
       }

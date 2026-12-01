@@ -50,27 +50,30 @@ async function inspectAndroidEditor(session) {
     scrollY: scrollState ? Number(scrollState[1]) : undefined };
 }
 
-async function exerciseDesktopInput(page, color, origin, session) {
+async function exerciseDesktopInput(page, color, origin, session, result) {
   const screen = page.locator('#screen');
   await screen.scrollIntoViewIfNeeded();
   const rect = await screen.boundingBox();
   const x = rect.x + rect.width / 2;
   await page.mouse.click(x, rect.y + rect.height / 2);
   await color([0x31, 0x69, 0x44]); // Android field received the tap.
-  const expectText = async (value) => {
+  const expectText = async (value, since) => {
     const crc = crc32(Buffer.from(value, 'utf8'));
     try {
       await color([(crc >>> 16) & 255, (crc >>> 8) & 255, crc & 255]);
     } catch (cause) {
       throw new Error('Android text field did not display ' + JSON.stringify(value), { cause });
     }
+    const visibleMs = Math.round(performance.now() - since);
     const editor = await inspectAndroidEditor(session);
     assert.equal(editor.text, value, 'text from Android accessibility');
+    return visibleMs;
   };
   await page.keyboard.type('Rail 7');
   await expectText('Rail 7');
 
   const cdp = await page.context().newCDPSession(page);
+  const firstInput = performance.now();
   try {
     await cdp.send('Input.imeSetComposition', { text: 'nihao', selectionStart: 5, selectionEnd: 5 });
     await cdp.send('Input.imeSetComposition', { text: '你好', selectionStart: 2, selectionEnd: 2 });
@@ -78,21 +81,29 @@ async function exerciseDesktopInput(page, color, origin, session) {
   } finally {
     await cdp.detach();
   }
-  await expectText('Rail 7你好');
+  result.firstChineseMs = await expectText('Rail 7你好', firstInput);
+  let prefix = 'Rail 7你好';
+  result.nextChineseMs = [];
+  for (const word of ['北京', '上海', '车站']) {
+    const since = performance.now();
+    await page.keyboard.insertText(word);
+    prefix += word;
+    result.nextChineseMs.push(await expectText(prefix, since));
+  }
 
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
   await page.evaluate(() => navigator.clipboard.writeText(' /车票 42!'));
   await page.keyboard.press('Control+v');
-  await expectText('Rail 7你好 /车票 42!');
+  await expectText(prefix + ' /车票 42!');
   await page.keyboard.press('ArrowLeft');
   await page.keyboard.press('Backspace');
-  await expectText('Rail 7你好 /车票 4!');
+  await expectText(prefix + ' /车票 4!');
   await page.keyboard.press('Delete');
-  await expectText('Rail 7你好 /车票 4');
+  await expectText(prefix + ' /车票 4');
   await page.keyboard.press('Enter');
   await color([0x93, 0x4f, 0xa1]);
   const editor = await inspectAndroidEditor(session);
-  assert.equal(editor.text, 'Rail 7你好 /车票 4', 'single-line Android field handled Enter');
+  assert.equal(editor.text, prefix + ' /车票 4', 'single-line Android field handled Enter');
 
   // Android can keep its software keyboard open after typing. Use the actual visible list.
   assert.equal(editor.scrollBounds?.length, 4, 'native ScrollView bounds are available');
@@ -178,7 +189,7 @@ async function main() {
       createOutputChannel: () => ({
         ...noOp,
         appendLine: (v) => {
-          if (/启动 Android|Boot completed in|ERROR|Android 命令|画面刷新|crash|disk space|截图|Failed|快照|signal|terminated|offline|无法获取/i.test(v))
+          if (/显示服务|启动 Android|Boot completed in|ERROR|Android 命令|画面刷新|crash|disk space|截图|Failed|快照|signal|terminated|offline|无法获取/i.test(v))
             console.log(v.slice(0, 220));
         }
       }),
@@ -218,6 +229,11 @@ async function main() {
       return receive?.(msg);
     });
     await page.addInitScript(() => {
+      const draw = CanvasRenderingContext2D.prototype.drawImage;
+      CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+        if (this.canvas.id === 'screen' && window.dragFrames !== undefined) window.dragFrames++;
+        return draw.apply(this, args);
+      };
       window.deliveredWheelY = 0;
       window.acquireVsCodeApi = () => ({ postMessage: msg => {
         const delivered = window.toHost(msg);
@@ -369,15 +385,21 @@ async function main() {
         await page.mouse.move(center, rect.y + rect.height * 0.88);
         await page.mouse.down();
         try {
-          for (let i = 1; i <= 10; i++) {
-            await page.mouse.move(center, rect.y + rect.height * (0.88 - i * 0.028));
+          await page.evaluate(() => { window.dragFrames = 0; window.dragStart = performance.now(); });
+          for (let i = 1; i <= 36; i++) {
+            await page.mouse.move(center, rect.y + rect.height * (0.88 - i * 0.009));
             await new Promise((resolve) => setTimeout(resolve, 30));
           }
           await color(orange, 4000);
         } finally {
           await page.mouse.up();
         }
-        result[mode] = { longPressBeforeReleaseMs: longPressMs, scrolledBeforeRelease: true };
+        const dragFps = await page.evaluate(() => {
+          const fps = window.dragFrames * 1000 / (performance.now() - window.dragStart);
+          delete window.dragFrames;
+          return Math.round(fps * 10) / 10;
+        });
+        result[mode] = { longPressBeforeReleaseMs: longPressMs, scrolledBeforeRelease: true, dragFps };
       }
       assert.ok(result.interactionFrames > 0, 'the Android 15 device delivered streamed interaction frames');
       // Save the same portrait profile for both versions before comparing restart.
@@ -398,8 +420,8 @@ async function main() {
     await color([blue, green, pink, orange], 120000);
     result.reopenToFrameMs = Math.round(performance.now() - reopenAt);
     result.requestedQuickBoot = messages.includes('正在恢复 Android 设备快照');
-    if (!process.env.PREVIEW_PROJECT) {
-      result.wheelOffsetsDownDownUpUpPx = await exerciseDesktopInput(page, color, origin, preview.session);
+    if (!baseline && preview.session && /^0\.(?:6|7)\./.test(version)) {
+      result.wheelOffsetsDownDownUpUpPx = await exerciseDesktopInput(page, color, origin, preview.session, result);
       result.directInput = ['typing', 'Chinese IME', 'paste', 'cursor', 'backspace', 'delete', 'enter'];
     }
     console.log('DEVICE_RESULT', JSON.stringify(result));

@@ -13,7 +13,9 @@ const target = path.join(directory, filename);
 const vendored = path.join(root, 'dist', 'node_modules');
 fs.rmSync(vendored, { recursive: true, force: true });
 function vendor(name, from, destination, ancestors = new Set()) {
-  const manifest = require.resolve(`${name}/package.json`, { paths: [from] });
+  const lookup = require('node:module').createRequire(path.join(from, 'package.json'));
+  const manifest = lookup.resolve.paths(name).map(dir => path.join(dir, name, 'package.json')).find(file => fs.existsSync(file));
+  if (!manifest) throw new Error(`找不到运行依赖：${name}`);
   const source = path.dirname(manifest);
   if (ancestors.has(source)) return;
   const next = new Set(ancestors).add(source);

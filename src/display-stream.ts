@@ -3,6 +3,7 @@ import { ChildProcessWithoutNullStreams } from 'node:child_process';
 // Keep only the newest complete frame while the extension is sending a previous
 // one. The raw stream is confined to the device host and never written to disk.
 export class DisplayStream {
+  readonly format = 'rgb' as const;
   private partial: Buffer;
   private filled = 0;
   private latest?: Buffer;

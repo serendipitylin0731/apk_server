@@ -46,6 +46,8 @@ test('guest IME commits exact Unicode, waits for binding, restores the default a
   const broadcasts = fixture.commands.filter(args => args.includes('broadcast'));
   assert.equal(broadcasts.length, 3);
   assert.equal(Buffer.from(broadcasts[0].at(-1)!, 'base64').toString(), text);
+  assert.equal(fixture.commands.filter(args => args.includes('enable')).length, 1);
+  await fixture.keyboard.release();
   assert.deepEqual(fixture.commands.slice(-2), [['shell', 'ime', 'set', "'" + original + "'"], ['shell', 'ime', 'disable', helper]]);
 });
 
@@ -72,7 +74,7 @@ test('an install succeeds before IME discovery, then both commits use the exact 
   assert.equal(fixture.checks(), 1);
   assert.equal(fixture.commands.filter(args => args.includes('install')).length, 1);
   assert.equal(enumerations, 2, 'a verified component is reused across commits');
-  assert.deepEqual(fixture.commands.filter(args => args.includes('enable')).map(args => args.at(-1)), [fullHelper, fullHelper]);
+  assert.deepEqual(fixture.commands.filter(args => args.includes('enable')).map(args => args.at(-1)), [fullHelper]);
   assert.equal(fixture.commands.filter(args => args.includes('broadcast')).length, 2);
 });
 

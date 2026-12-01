@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { acquireLock, delay } from './io';
 import { run } from './process';
+import { EmulatorDisplay, PreviewStream } from './emulator-display';
 import { DisplayStream } from './display-stream';
 import { androidKey, canUseInputText, GuestKeyboard, keyboardPackage } from './keyboard';
 import { createAvd, RuntimePaths } from './provision';
@@ -39,7 +40,12 @@ export class AndroidSession {
   private serverPort = 0;
   private env: NodeJS.ProcessEnv;
   private diagnostics = '';
-  private stream?: DisplayStream;
+  private stream?: PreviewStream;
+  private display?: EmulatorDisplay;
+  private displayDir?: string;
+  private nativeFrameFailed = false;
+  private nativeTouch?: { x: number; y: number };
+  private nativeTouchFailed = false;
   private canStream = true;
   private captureController = new AbortController();
   private control = Promise.resolve();
@@ -167,7 +173,14 @@ export class AndroidSession {
       try { ramdisk = await prepareSoftwareBoot(this.runtime.image, this.runtime.api, progress, signal, this.runtime.androidHome); }
       catch (error) { aborted(signal); this.log(`启动优化配置不可用，使用官方启动配置：${message(error)}`); }
     }
+    let grpcPort: number | undefined;
+    if (!software && process.platform === 'linux') {
+      this.displayDir = await fs.mkdtemp(path.join(this.env.TMPDIR!, 'display-'));
+      this.env.XDG_RUNTIME_DIR = this.displayDir;
+      grpcPort = await this.freePort();
+    }
     const args = ['-avd', this.activeAvd, '-port', String(port), '-no-window', '-no-metrics', '-no-audio', '-no-boot-anim',
+      ...(grpcPort ? ['-grpc', String(grpcPort), '-grpc-use-token'] : []),
       ...(this.quickBoot ? cold ? ['-no-snapshot-load'] : [] : ['-no-snapshot']), '-gpu', 'swiftshader',
       ...(software ? ['-cores', '2'] : []), ...(ramdisk ? ['-ramdisk', ramdisk] : []), '-accel', software ? 'off' : 'on'];
     if (software) { this.env.ANDROID_I_WANT_MY_TCG = 'yes'; }
@@ -226,7 +239,10 @@ export class AndroidSession {
     await this.adb(['shell', 'wm', 'dismiss-keyguard'], signal);
     this.booted = true;
     this.restoredSnapshot = restoring;
-    if (restoring && isWsl) { this.log('WSL 快照已恢复，使用普通截图刷新画面。'); }
+    if (grpcPort && this.displayDir) {
+      this.display = await EmulatorDisplay.connect(this.displayDir, grpcPort).catch(() => undefined);
+      this.log(this.display ? '已连接模拟器显示服务。' : '模拟器显示服务不可用，使用 ADB 显示。');
+    }
   }
   private async installed(packageName: string, sha256: string | undefined, signal: AbortSignal): Promise<boolean> {
     if (!sha256 || !/^[a-f0-9]{64}$/.test(sha256)) { return false; }
@@ -306,15 +322,29 @@ export class AndroidSession {
     if (density !== profile.density) { changes.push(['wm', 'density', profile.density]); }
     if (rotation !== profile.rotation) { changes.push(['wm', rotationCommand, 'lock', profile.rotation]); }
     if (changes.length) { await this.adb(['shell', ...changes.flatMap((cmd, i) => i ? ['&&', ...cmd] : cmd)], signal); }
+    this.nativeFrameFailed = false;
     if (changingMode) { await delay(400, signal); }
     this.screenMode = mode;
   }
   startDisplayStream(width: number, height: number, notify: () => void): void {
+    if (this.captureController.signal.aborted) { return; }
+    if (this.stream) { this.stream.touch(); return; }
+    if (this.display && !this.nativeFrameFailed && this.screenMode === 'phone' && width < height) {
+      this.stream = this.display.stream(width, height, notify, paused => {
+        this.stream = undefined;
+        if (!paused) {
+          this.nativeFrameFailed = true;
+          this.log('显示服务未返回匹配的画面，已切换到 ADB 显示。');
+          this.startDisplayStream(width, height, notify);
+          notify();
+        }
+      });
+      return;
+    }
     // On WSL the screenrecord virtual display can freeze screencap after a
     // Quick Boot restore, even when the initial screenshot was successful.
     if (!this.canStream || this.skipSnapshots || (this.restoredSnapshot && isWsl) ||
         process.platform !== 'linux' || this.selectedMode !== 'hardware' || this.captureController.signal.aborted) { return; }
-    if (this.stream) { this.stream.touch(); return; }
     const scale = Math.min(1, 720 / Math.max(width, height));
     const w = Math.max(2, 2 * Math.round(width * scale / 2)), h = Math.max(2, 2 * Math.round(height * scale / 2));
     const args = ['-P', String(this.serverPort), '-s', this.serial, 'shell', '-T', 'screenrecord',
@@ -328,13 +358,17 @@ export class AndroidSession {
       notify();
     });
   }
-  get displayStream(): DisplayStream | undefined { return this.stream; }
+  get displayStream(): PreviewStream | undefined { return this.stream; }
   stopDisplayStream(): void { this.stream?.stop(true); }
   async frame(signal?: AbortSignal): Promise<Buffer> {
     const captureSignal = signal ? AbortSignal.any([signal, this.captureController.signal]) : this.captureController.signal;
     const png = await this.adb(['exec-out', 'screencap', '-p'], captureSignal, this.selectedMode === 'software' ? 60_000 : 15_000);
     if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) { throw new Error('Android 返回了无效的截图。'); }
     return png;
+  }
+  warmKeyboard(): void {
+    this.keyboard ??= new GuestKeyboard(this.adb.bind(this), this.installed.bind(this));
+    void this.keyboard.warm(this.captureController.signal).catch(() => { /* Retry on actual input. */ });
   }
   cancelTouch(): Promise<void> {
     return this.input({ type: 'pointer', phase: 'cancel' }, { width: 1, height: 1 });
@@ -377,6 +411,14 @@ export class AndroidSession {
       return String(Math.max(0, Math.min(max - 1, Math.round(value))));
     };
     const args = ['shell', 'input'];
+    if (action.type === 'prepareKeyboard') {
+      this.keyboard ??= new GuestKeyboard(this.adb.bind(this), this.installed.bind(this));
+      // A cancelled composition can finish before the component is ready.
+      // A confirmed commit will surface any persistent preparation error.
+      await this.keyboard.prepare(this.captureController.signal).catch(() => undefined);
+      return;
+    }
+    if (action.type === 'releaseKeyboard') { await this.keyboard?.release(); return; }
     if (action.type === 'wheel') {
       if (this.touchDown || (!action.deltaX && !action.deltaY)) { return; }
       const x = coordinate(action.x, dimensions.width), y = coordinate(action.y, dimensions.height);
@@ -401,6 +443,23 @@ export class AndroidSession {
       }
     } else if (action.type === 'pointer') {
       const phase = action.phase;
+      const nativeDown = phase === 'down' && !this.nativeTouchFailed && this.stream?.format === 'png' &&
+        this.screenMode === 'phone' && dimensions.width === 720 && dimensions.height === 1280;
+      if (this.display && (nativeDown || this.nativeTouch)) {
+        if (!['down', 'move', 'up', 'cancel'].includes(phase ?? '')) { throw new Error('无效的触控阶段。'); }
+        const point = phase === 'cancel' ? this.nativeTouch! : {
+          x: Number(coordinate(action.x, dimensions.width)), y: Number(coordinate(action.y, dimensions.height))
+        };
+        this.touchDown = phase === 'down' || phase === 'move';
+        this.nativeTouch = this.touchDown ? point : undefined;
+        try { await this.display.finger(point.x, point.y, this.touchDown); }
+        catch (error) {
+          this.nativeTouchFailed = true; this.touchDown = false; this.nativeTouch = undefined;
+          await this.display.finger(point.x, point.y, false).catch(() => undefined);
+          throw error;
+        }
+        return;
+      }
       if (phase === 'cancel') {
         if (!this.touchDown) { return; }
         this.touchDown = false;
@@ -441,7 +500,11 @@ export class AndroidSession {
   }
   private async stopEmulator(): Promise<void> {
     await this.control;
+    await this.keyboard?.release().catch(error => this.log(message(error)));
     this.keyboard = undefined;
+    this.stopDisplayStream();
+    this.display?.close(); this.display = undefined;
+    this.nativeTouch = undefined; this.nativeTouchFailed = false; this.nativeFrameFailed = false;
     const child = this.process;
     if (child && child.exitCode === null && child.signalCode === null) {
       if (process.platform === 'linux' && this.selectedMode === 'software') {
@@ -461,6 +524,10 @@ export class AndroidSession {
       if (child.exitCode === null && child.signalCode === null) { throw new Error('无法结束旧的 Android 进程，请关闭预览后重试。'); }
     }
     if (this.serverPort) { await run(this.runtime.adb, ['-P', String(this.serverPort), 'kill-server'], { env: this.env, timeout: 5000 }).catch(error => this.log(String(error))); }
+    if (this.displayDir) {
+      await fs.rm(this.displayDir, { recursive: true, force: true }).catch(error => this.log(message(error)));
+      this.displayDir = undefined;
+    }
     this.process = undefined;
     this.booted = false;
     this.restoredSnapshot = false;

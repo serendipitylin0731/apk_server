@@ -3,7 +3,7 @@
   "displayName": "APK Preview",
   "icon": "media/icon.png",
   "description": "在 VS Code 中安装并交互预览 APK，自动准备 Android 运行环境，支持手机 / 平板与最近使用缓存。",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {
@@ -142,6 +142,8 @@
     "release:version": "node scripts/version.cjs"
   },
   "dependencies": {
+    "@grpc/grpc-js": "1.14.7",
+    "@grpc/proto-loader": "0.8.1",
     "@xmldom/xmldom": "0.9.12",
     "yauzl": "3.4.0"
   },

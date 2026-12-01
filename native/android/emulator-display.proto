@@ -1,0 +1,12 @@
+// Wire-compatible subset of the Android Emulator SDK's emulator_controller.proto.
+syntax = "proto3";
+package android.emulation.control;
+service EmulatorController {
+  rpc streamScreenshot(ImageFormat) returns (stream Image);
+  rpc sendTouch(TouchEvent) returns (Empty);
+}
+message Empty {}
+message ImageFormat { uint32 width = 3; uint32 height = 4; }
+message Image { ImageFormat format = 1; bytes image = 4; }
+message TouchEvent { repeated Touch touches = 1; }
+message Touch { int32 x = 1; int32 y = 2; int32 identifier = 3; int32 pressure = 4; }

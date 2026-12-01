@@ -29,18 +29,23 @@ export function canUseInputText(text: string): boolean {
 }
 
 export class GuestKeyboard {
-  private installed = false;
+  private installation?: Promise<void>;
   private registeredId?: string;
+  private active = false;
+  private restoreIme?: string;
+  private disableIme?: string;
   constructor(private readonly adb: Adb, private readonly matchesInstalled: (pkg: string, hash: string, signal: AbortSignal) => Promise<boolean>) {}
 
-  private async ensureInstalled(signal: AbortSignal): Promise<void> {
-    if (this.installed) { return; }
+  warm(signal: AbortSignal): Promise<void> {
+    return this.installation ??= this.install(signal).catch(error => { this.installation = undefined; throw error; });
+  }
+
+  private async install(signal: AbortSignal): Promise<void> {
     if (!await this.matchesInstalled(keyboardPackage, keyboardSha256, signal)) {
       const file = path.resolve(__dirname, '..', 'native', 'android', 'keyboard.apk');
       const result = await this.adb(['install', '-r', file], signal, 120_000);
       if (!/^Success\s*$/m.test(result.toString())) { throw new Error('虚拟设备未能安装插件自带的输入组件。'); }
     }
-    this.installed = true;
   }
 
   private async registered(signal: AbortSignal): Promise<string> {
@@ -73,29 +78,45 @@ export class GuestKeyboard {
     }
   }
 
-  async commit(text: string, signal: AbortSignal): Promise<void> {
-    await this.ensureInstalled(signal);
+  async prepare(signal: AbortSignal): Promise<void> {
+    if (this.active) { return; }
+    await this.warm(signal);
     const original = (await this.adb(['shell', 'settings', 'get', 'secure', 'default_input_method'], signal)).toString().trim();
     if (!/^[\w.]+\/[\w.$]+$/.test(original)) { throw new Error('无法识别设备当前输入法。'); }
-    const switching = !isHelper(original);
-    let enabledHere: string | undefined;
-    let restoreDefault = false;
+    const timeout = AbortSignal.timeout(20_000);
+    const setup = AbortSignal.any([signal, timeout]);
     try {
-      const timeout = AbortSignal.timeout(20_000);
-      const setup = AbortSignal.any([signal, timeout]);
-      try {
-        await this.registered(setup);
-        if (switching) {
-          const enabled = (await this.adb(['shell', 'ime', 'list', '-s'], setup)).toString().trim().split(/\r?\n/).some(isHelper);
-          if (!enabled) { enabledHere = await this.configure('enable', setup); }
-          restoreDefault = true;
-          await this.configure('set', setup);
-        }
-      } catch (error) {
-        aborted(signal);
-        if (timeout.aborted) { throw new Error('已安装键盘组件，等待 Android 注册并启用输入法超时。'); }
-        throw error;
+      await this.registered(setup);
+      if (!isHelper(original)) {
+        const enabled = (await this.adb(['shell', 'ime', 'list', '-s'], setup)).toString().trim().split(/\r?\n/).some(isHelper);
+        if (!enabled) { this.disableIme = await this.configure('enable', setup); }
+        this.restoreIme = original;
+        await this.configure('set', setup);
       }
+      this.active = true;
+    } catch (error) {
+      await this.release();
+      aborted(signal);
+      if (timeout.aborted) { throw new Error('已安装键盘组件，等待 Android 注册并启用输入法超时。'); }
+      throw error;
+    }
+  }
+
+  async release(): Promise<void> {
+    this.active = false;
+    if (this.restoreIme) {
+      await this.adb(['shell', 'ime', 'set', "'" + this.restoreIme + "'"], undefined, 5000);
+      this.restoreIme = undefined;
+    }
+    if (this.disableIme) {
+      await this.adb(['shell', 'ime', 'disable', this.disableIme], undefined, 5000);
+      this.disableIme = undefined;
+    }
+  }
+
+  async commit(text: string, signal: AbortSignal): Promise<void> {
+    await this.prepare(signal);
+    try {
       const data = Buffer.from(text, 'utf8').toString('base64');
       // The IME can bind after "ime set" returns. Retry only an explicit
       // no-editor response, never a timeout with an ambiguous commit result.
@@ -108,12 +129,9 @@ export class GuestKeyboard {
         await delay(60 * (attempt + 1), signal);
       }
       throw new Error('请先点击应用中的输入框，再输入文字。');
-    } finally {
-      // Stop/recovery waits for the input queue before saving the device. Use
-      // an independent timeout so cancellation also gives the guest its IME back.
-      // Component names can contain a dollar sign in nested Java classes.
-      try { if (restoreDefault) { await this.adb(['shell', 'ime', 'set', "'" + original + "'"], undefined, 5000); } }
-      finally { if (enabledHere) { await this.adb(['shell', 'ime', 'disable', enabledHere], undefined, 5000); } }
+    } catch (error) {
+      await this.release();
+      throw error;
     }
   }
 }

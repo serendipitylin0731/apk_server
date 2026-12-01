@@ -32,7 +32,7 @@
   const acceptsKeyboard = () => ready && !busy && document.activeElement === keyboard;
   const deviceKeys = new Set(['Backspace', 'Delete', 'Enter', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']);
   let composing = false;
-  keyboard.addEventListener('compositionstart', () => { composing = true; });
+  keyboard.addEventListener('compositionstart', () => { composing = true; if (acceptsKeyboard()) send('input', { action: { type: 'prepareKeyboard' } }); });
   keyboard.addEventListener('compositionend', event => {
     if (composing && acceptsKeyboard()) sendText(event.data);
     composing = false;
@@ -49,8 +49,29 @@
     event.preventDefault();
     send('input', { action: { type: 'key', key: event.key } });
   });
-  keyboard.addEventListener('blur', () => { composing = false; keyboard.value = ''; });
+  keyboard.addEventListener('blur', () => { composing = false; keyboard.value = ''; send('input', { action: { type: 'releaseKeyboard' } }); });
   const context = screen.getContext('2d', { alpha: false });
+  let pendingFrame, decoding = false;
+  const paintLatest = async () => {
+    if (decoding) return;
+    decoding = true;
+    try {
+      while (pendingFrame && ready) {
+        const { data, id } = pendingFrame;
+        pendingFrame = undefined;
+        let image;
+        try {
+          image = await createImageBitmap(new Blob([data.bytes], { type: 'image/png' }));
+          if (!ready || id <= paintedFrame) continue;
+          if (screen.width !== data.width) screen.width = data.width;
+          if (screen.height !== data.height) screen.height = data.height;
+          context.drawImage(image, 0, 0, screen.width, screen.height); paintedFrame = id;
+          $('empty').hidden = true; $('device').hidden = false;
+        } catch { /* Keep the last complete frame. */ }
+        finally { image?.close(); }
+      }
+    } finally { decoding = false; }
+  };
   const point = (event, rect = screen.getBoundingClientRect()) => {
     return { x: (event.clientX - rect.left) / rect.width * screen.width, y: (event.clientY - rect.top) / rect.height * screen.height };
   };
@@ -71,7 +92,7 @@
     if (event.shiftKey && !dx) { dx = dy; dy = 0; }
     if (!wheel) {
       wheel = { type: 'wheel', deltaX: 0, deltaY: 0 };
-      wheelTimer = setTimeout(flushWheel, 45);
+      wheelTimer = setTimeout(flushWheel, 16);
     }
     Object.assign(wheel, point(event, rect));
     const linePixels = 16;
@@ -135,7 +156,7 @@
       $('status').textContent = ready ? (data.executionMode === 'software' ? '● 软件兼容模式 · 较慢' : '● 硬件加速运行中') : busy ? '● 正在准备' : '○ 等待加载'; $('status').classList.toggle('ready', ready);
       for (const mode of ['phone', 'tablet']) $(mode).setAttribute('aria-pressed', String(data.mode === mode));
       $('device').className = data.mode; $('controls').hidden = !ready;
-      if (!ready) { paintedFrame = ++nextFrame; $('device').hidden = true; $('empty').hidden = false; }
+      if (!ready) { pendingFrame = undefined; paintedFrame = ++nextFrame; $('device').hidden = true; $('empty').hidden = false; }
       $('app-info').textContent = data.app ? `${data.app.label} · ${data.app.version} · ${data.app.packageName}` : '';
       $('history').replaceChildren(); $('cache-count').textContent = `${data.history.length} / 5`;
       if (!data.history.length) { const p = document.createElement('p'); p.className = 'none'; p.textContent = '加载后的安装包会保留在这里，点击即可切换。'; $('history').append(p); }
@@ -150,16 +171,8 @@
       if (data.transfer?.total) { $('progress').value = Math.min(100, data.transfer.received / data.transfer.total * 100); $('transferred').textContent = `${size(data.transfer.received)} / ${size(data.transfer.total)}`; }
       else { $('progress').removeAttribute('value'); $('transferred').textContent = data.transfer ? `${size(data.transfer.received)} · 总大小未知` : ''; }
     } else if (data.type === 'frame' && ready) {
-      const id = ++nextFrame;
-      void createImageBitmap(new Blob([data.bytes], { type: 'image/png' })).then(frame => {
-        try {
-          if (!ready || id <= paintedFrame) return;
-          if (screen.width !== data.width) screen.width = data.width;
-          if (screen.height !== data.height) screen.height = data.height;
-          context.drawImage(frame, 0, 0, screen.width, screen.height); paintedFrame = id;
-          $('empty').hidden = true; $('device').hidden = false;
-        } finally { frame.close(); }
-      }).catch(() => { /* Keep the last complete frame until the next capture. */ });
+      pendingFrame = { data, id: ++nextFrame };
+      void paintLatest();
     }
   });
   window.addEventListener('pagehide', cancelInteraction);
