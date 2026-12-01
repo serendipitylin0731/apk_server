@@ -24,6 +24,8 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+        env:
+          LD_PRELOAD: ${{ github.workspace }}/native/linux-x64/libapk-preview-nodump.so
       - run: npm run package
       - name: Verify the freshly built installer
         env:

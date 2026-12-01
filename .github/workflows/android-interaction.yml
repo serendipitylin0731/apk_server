@@ -24,11 +24,18 @@ jobs:
       - name: Verify WSL memory containment on an isolated Linux kernel
         if: github.ref_name == 'verify/wsl-memory'
         run: |
+          # The service manager must inherit KVM membership as well as the
+          # shell on this disposable VM. /dev/kvm can be recreated after use.
+          sudo usermod -aG kvm "$(id -un)"
           sudo loginctl enable-linger "$(id -un)"
-          sudo systemctl start "user@$(id -u).service"
+          sudo systemctl restart "user@$(id -u).service"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
-          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0660"' | sudo tee /etc/udev/rules.d/99-apk-preview-ci-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          systemd-run --user --pipe --wait --collect /usr/bin/test -w /dev/kvm
           systemd-run --user --pipe --wait --collect --unit=apk-preview-memory-test-client.service \
             -p MemoryMax=8G -E XDG_RUNTIME_DIR -E LD_PRELOAD -E RUNNER_ENVIRONMENT \
             "$(command -v node)" "$GITHUB_WORKSPACE/test/device/memory-guard.cjs"

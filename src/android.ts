@@ -262,6 +262,7 @@ export class AndroidSession {
     const cause = detail.match(/WSL 预览内存保护：[^\r\n]+/g)?.at(-1);
     if (cause) { return new Error(cause); }
     if (/already (?:exists|loaded)|already has a fragment/i.test(detail)) { return new Error('WSL 已有 APK 预览占用模拟器，请关闭该预览后再试。'); }
+    if (isAccelerationFailure(detail)) { return new Error('WSL 受保护的模拟器无法使用硬件加速。请检查 systemd 用户服务对 /dev/kvm 的权限，或在设置中选择 software 后手动重试。'); }
     if (/out.of.memory|oom.kill|status=9\/KILL|SIGKILL/i.test(detail)) { return new Error('WSL 受保护的模拟器已被终止。请检查内存余量后手动重试。'); }
     return new Error(`WSL 受保护的模拟器未能继续运行。请检查 systemd 用户服务及内存余量后手动重试。\n${detail.trim()}`);
   }
