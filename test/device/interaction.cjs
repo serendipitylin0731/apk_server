@@ -40,13 +40,12 @@ async function inspectAndroidEditor(session) {
   await session.adb(['shell', 'uiautomator', 'dump', snapshot], undefined, 12000);
   const xml = await session.adb(['shell', 'cat', snapshot], undefined, 3000);
   const nodes = new DOMParser().parseFromString(xml.toString(), 'application/xml').getElementsByTagName('node');
-  for (let i = 0; i < nodes.length; i++) {
-    const node = nodes.item(i);
-    if (node.getAttribute('class') === 'android.widget.EditText') {
-      return { text: node.getAttribute('text'), focused: node.getAttribute('focused'), bounds: node.getAttribute('bounds') };
-    }
-  }
-  return { missing: true, packages: [...new Set(Array.from(nodes, node => node.getAttribute('package')))] };
+  const app = Array.from(nodes).filter(node => node.getAttribute('package') === 'example.apkpreview.gestures');
+  const editor = app.find(node => node.getAttribute('class') === 'android.widget.EditText');
+  if (!editor) return { missing: true, packages: [...new Set(Array.from(nodes, node => node.getAttribute('package')))] };
+  const scroll = app.find(node => node.getAttribute('class') === 'android.widget.ScrollView');
+  return { text: editor.getAttribute('text'), focused: editor.getAttribute('focused'),
+    bounds: editor.getAttribute('bounds'), scrollBounds: scroll?.getAttribute('bounds').match(/-?\d+/g)?.map(Number) };
 }
 
 async function exerciseDesktopInput(page, color, origin, session) {
@@ -88,8 +87,17 @@ async function exerciseDesktopInput(page, color, origin, session) {
   await expectText('Rail 7你好 /车票 4!');
   await page.keyboard.press('Delete');
   await expectText('Rail 7你好 /车票 4');
+  await page.keyboard.press('Enter');
+  await color([0x93, 0x4f, 0xa1]);
+  const editor = await inspectAndroidEditor(session);
+  assert.equal(editor.text, 'Rail 7你好 /车票 4', 'single-line Android field handled Enter');
 
-  await page.mouse.move(x, rect.y + rect.height * 0.8);
+  // Android can keep its software keyboard open after typing. Use the actual visible list.
+  assert.equal(editor.scrollBounds?.length, 4, 'native ScrollView bounds are available');
+  const [left, top, right, bottom] = editor.scrollBounds;
+  const size = await screen.evaluate(element => ({ width: element.width, height: element.height }));
+  await page.mouse.move(rect.x + rect.width * (left + right) / (2 * size.width),
+    rect.y + rect.height * (top + bottom) / (2 * size.height));
   const offsets = [];
   for (const direction of [1, 1, -1, -1]) {
     for (let i = 0; i < 4; i++) await page.mouse.wheel(0, direction * 80);
@@ -210,7 +218,8 @@ async function main() {
         const w = img instanceof HTMLCanvasElement ? img.width : img.naturalWidth;
         const h = img instanceof HTMLCanvasElement ? img.height : img.naturalHeight;
         if (!w || !h) return;
-        ctx.drawImage(img, Math.floor(w / 2), Math.floor(h / 4), 1, 1, 0, 0, 1, 1);
+        // Android's IME can shrink the top panel to less than a quarter of the screen.
+        ctx.drawImage(img, Math.floor(w / 2), Math.floor(h * 0.15), 1, 1, 0, 0, 1, 1);
         return ctx.getImageData(0, 0, 1, 1).data;
       };
     });
@@ -374,7 +383,7 @@ async function main() {
     result.requestedQuickBoot = messages.includes('正在恢复 Android 设备快照');
     if (!process.env.PREVIEW_PROJECT) {
       result.wheelOffsetsDownDownUpUpPx = await exerciseDesktopInput(page, color, origin, preview.session);
-      result.directInput = ['typing', 'Chinese IME', 'paste', 'cursor', 'backspace', 'delete'];
+      result.directInput = ['typing', 'Chinese IME', 'paste', 'cursor', 'backspace', 'delete', 'enter'];
     }
     console.log('DEVICE_RESULT', JSON.stringify(result));
     if (process.env.GITHUB_STEP_SUMMARY)

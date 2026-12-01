@@ -5,6 +5,7 @@ import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.EditText;
@@ -40,6 +41,14 @@ public final class Probe extends Activity implements TextWatcher {
             return false;
         });
         editor.addTextChangedListener(this);
+        editor.setOnKeyListener((v, code, event) -> {
+            if (code != KeyEvent.KEYCODE_ENTER) return false;
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                target.setBackgroundColor(0xff934fa1);
+                Log.i("ApkPreviewProbe", "enter");
+            }
+            return true;
+        });
         root.addView(editor, new LinearLayout.LayoutParams(-1, -2));
         ScrollView scroll = new ScrollView(this);
         LinearLayout rows = new LinearLayout(this);
