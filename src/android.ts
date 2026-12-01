@@ -26,6 +26,7 @@ export function parseBadging(output: string): AppInfo {
   return { packageName, activity, version: /^package:.*?versionName='([^']*)'/m.exec(output)?.[1] ?? '', label: /^application-label(?:-zh-CN)?:'([^']*)'/m.exec(output)?.[1] ?? packageName };
 }
 export function shellQuote(value: string): string { return "'" + value.replace(/'/g, "'\\''") + "'"; }
+interface InputAction { type: string; phase?: string; x?: number; y?: number; x2?: number; y2?: number; duration?: number; key?: string; text?: string }
 export class AndroidSession {
   private process?: ChildProcess;
   private serial = '';
@@ -35,6 +36,8 @@ export class AndroidSession {
   private captureController = new AbortController();
   private control = Promise.resolve();
   private stopPromise?: Promise<void>;
+  private pendingMove?: { action: InputAction; done: Promise<void> };
+  private touchDown = false;
   private booted = false;
   private runtimeReady = false;
   private screenMode?: Mode;
@@ -53,6 +56,11 @@ export class AndroidSession {
       ANDROID_SDK_HOME: path.dirname(runtime.androidHome) };
   }
   async start(apk: string, mode: Mode, progress: Progress, signal: AbortSignal, sha256?: string): Promise<AppInfo> {
+    await this.prepareDevice(mode, progress, signal);
+    const info = parseBadging((await run(this.runtime.aapt2, ['dump', 'badging', apk], { signal, env: this.env })).toString());
+    return this.install(apk, info, progress, signal, sha256);
+  }
+  async prepareDevice(mode: Mode, progress: Progress, signal: AbortSignal): Promise<void> {
     if (!this.runtimeReady) {
       aborted(signal);
       const temp = path.join(this.runtime.androidHome, 'temp'); await fs.mkdir(temp, { recursive: true });
@@ -60,10 +68,8 @@ export class AndroidSession {
       if (process.platform === 'linux') { this.env = await prepareLinuxGuard(this.runtime.emulator, this.env, signal, undefined, this.runtime.androidHome); }
       this.runtimeReady = true;
     }
-    const info = parseBadging((await run(this.runtime.aapt2, ['dump', 'badging', apk], { signal, env: this.env })).toString());
     if (!this.booted) { await this.boot(progress, signal); }
     await this.setMode(mode, signal);
-    return this.install(apk, info, progress, signal, sha256);
   }
   private async boot(progress: Progress, signal: AbortSignal): Promise<void> {
     progress('正在准备独立 Android 设备（其他窗口使用时会等待）');
@@ -103,7 +109,7 @@ export class AndroidSession {
     this.activeAvd = software ? `${this.runtime.avd}_software_v1` : this.runtime.avd;
     this.selectedMode = software ? 'software' : 'hardware';
     this.releaseLock = await acquireLock(path.join(this.runtime.avdHome, `${this.activeAvd}.session.lock`), signal);
-    if (software) { await createAvd({ ...this.runtime, avd: this.activeAvd }); }
+    await createAvd({ ...this.runtime, avd: this.activeAvd });
   }
   private async launchWithRecovery(software: boolean, progress: Progress, signal: AbortSignal): Promise<void> {
     const snapshot = path.join(this.runtime.avdHome, `${this.activeAvd}.avd`, 'snapshots', 'default_boot', 'snapshot.pb');
@@ -186,7 +192,7 @@ export class AndroidSession {
         if (completed) { break; }
       } catch { aborted(signal); }
       progress(`等待 Android 启动${software ? '（纯软件模式）' : ''} · ${Math.floor((Date.now() - start) / 1000)} 秒`);
-      await delay(1500, signal);
+      await delay(software ? 1500 : 400, signal);
     }
     await this.adb(['shell', 'wm', 'dismiss-keyguard'], signal);
     this.booted = true;
@@ -248,11 +254,13 @@ export class AndroidSession {
   }
   async setMode(mode: Mode, signal?: AbortSignal): Promise<void> {
     if (this.screenMode === mode) { return; }
+    await this.cancelTouch();
+    const changingMode = this.screenMode !== undefined;
     this.screenMode = undefined;
     const profile = profiles[mode];
     const rotationCommand = this.runtime.api <= 30 ? 'set-user-rotation' : 'user-rotation';
     await this.adb(['shell', 'wm', 'size', profile.size, '&&', 'wm', 'density', profile.density, '&&', 'wm', rotationCommand, 'lock', profile.rotation], signal);
-    await delay(400, signal);
+    if (changingMode) { await delay(400, signal); }
     this.screenMode = mode;
   }
   async frame(): Promise<Buffer> {
@@ -260,27 +268,57 @@ export class AndroidSession {
     if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) { throw new Error('Android 返回了无效的截图。'); }
     return png;
   }
-  input(action: { type: string; x?: number; y?: number; x2?: number; y2?: number; duration?: number; key?: string; text?: string }, dimensions: { width: number; height: number }): Promise<void> {
+  cancelTouch(): Promise<void> {
+    return this.input({ type: 'pointer', phase: 'cancel' }, { width: 1, height: 1 });
+  }
+  input(action: InputAction, dimensions: { width: number; height: number }): Promise<void> {
+    // Keep at most one unsent move between two edges. Preserve DOWN/UP/CANCEL
+    // order even when the guest is slower than the browser's pointer stream.
+    if (action.type === 'pointer' && action.phase === 'move' && this.pendingMove) {
+      this.pendingMove.action = action; return this.pendingMove.done;
+    }
+    const entry = { action, done: this.control };
+    const moving = action.type === 'pointer' && action.phase === 'move';
+    this.pendingMove = moving ? entry : undefined;
+    entry.done = this.control.then(() => {
+      if (this.pendingMove === entry) { this.pendingMove = undefined; }
+      return this.sendInput(entry.action, dimensions);
+    });
+    this.control = entry.done.catch(() => undefined); return entry.done;
+  }
+  private async sendInput(action: InputAction, dimensions: { width: number; height: number }): Promise<void> {
     const coordinate = (value: unknown, max: number) => {
       if (typeof value !== 'number' || !Number.isFinite(value)) { throw new Error('无效的触控坐标。'); }
       return String(Math.max(0, Math.min(max - 1, Math.round(value))));
     };
-    // Serialize gestures so a fast click cannot overtake a swipe.
-    const next = this.control.then(async () => {
-      const args = ['shell', 'input'];
-      if (action.type === 'tap') { args.push('tap', coordinate(action.x, dimensions.width), coordinate(action.y, dimensions.height)); }
-      else if (action.type === 'swipe') {
-        args.push('swipe', coordinate(action.x, dimensions.width), coordinate(action.y, dimensions.height), coordinate(action.x2, dimensions.width), coordinate(action.y2, dimensions.height), String(Math.max(100, Math.min(2000, Number(action.duration) || 300))));
-      } else if (action.type === 'key') {
-        const code = ({ back: '4', home: '3', recent: '187', enter: '66', delete: '67' } as Record<string, string>)[action.key ?? ''];
-        if (!code) { throw new Error('无效的按键。'); } args.push('keyevent', code);
-      } else if (action.type === 'text') {
-        if (typeof action.text !== 'string' || !/^[\x20-\x7E]{1,200}$/.test(action.text)) { throw new Error('文字输入暂支持 1–200 个英文、数字及半角符号。'); }
-        args.push('text', shellQuote(action.text.replace(/ /g, '%s')));
-      } else { throw new Error('未知操作。'); }
-      await this.adb(args, this.captureController.signal);
-    });
-    this.control = next.catch(() => undefined); return next;
+    const args = ['shell', 'input'];
+    if (action.type === 'pointer') {
+      const phase = action.phase;
+      if (phase === 'cancel') {
+        if (!this.touchDown) { return; }
+        this.touchDown = false;
+        // Android 11's input tool has DOWN/MOVE/UP, but no CANCEL action.
+        if (this.runtime.api === 30) {
+          await this.adb([...args, 'motionevent', 'MOVE', '-1', '-1'], this.captureController.signal);
+          args.push('motionevent', 'UP', '-1', '-1');
+        } else { args.push('motionevent', 'CANCEL'); }
+      } else {
+        if (phase !== 'down' && phase !== 'move' && phase !== 'up') { throw new Error('无效的触控阶段。'); }
+        if (phase !== 'down' && !this.touchDown) { return; }
+        args.push('motionevent', phase.toUpperCase(), coordinate(action.x, dimensions.width), coordinate(action.y, dimensions.height));
+        this.touchDown = phase !== 'up';
+      }
+    } else if (action.type === 'tap') { args.push('tap', coordinate(action.x, dimensions.width), coordinate(action.y, dimensions.height)); }
+    else if (action.type === 'swipe') {
+      args.push('swipe', coordinate(action.x, dimensions.width), coordinate(action.y, dimensions.height), coordinate(action.x2, dimensions.width), coordinate(action.y2, dimensions.height), String(Math.max(100, Math.min(2000, Math.round(Number(action.duration) || 300)))));
+    } else if (action.type === 'key') {
+      const code = ({ back: '4', home: '3', recent: '187', enter: '66', delete: '67' } as Record<string, string>)[action.key ?? ''];
+      if (!code) { throw new Error('无效的按键。'); } args.push('keyevent', code);
+    } else if (action.type === 'text') {
+      if (typeof action.text !== 'string' || !/^[\x20-\x7E]{1,200}$/.test(action.text)) { throw new Error('文字输入暂支持 1–200 个英文、数字及半角符号。'); }
+      args.push('text', shellQuote(action.text.replace(/ /g, '%s')));
+    } else { throw new Error('未知操作。'); }
+    await this.adb(args, this.captureController.signal);
   }
   stop(): Promise<void> { return this.stopPromise ??= this.stopInternal(); }
   private async stopInternal(): Promise<void> {

@@ -5,7 +5,7 @@ export function webviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri): 
   const asset = (name: string) => webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', name));
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src blob:; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <link href="${asset('preview.css')}" rel="stylesheet"><title>APK 安装预览</title></head>
 <body><header><div class="brand"><span class="logo">A</span><div><strong>APK Preview</strong><small>在编辑器中运行 Android 应用</small></div></div><button id="logs" class="quiet">运行日志 ↗</button></header>
 <main><aside><div class="section-title">安装包 <span>APK</span></div><div class="file-card"><span class="file-icon">↧</span><strong id="filename">选择安装包</strong><p id="source">点击 APK 文件，或选择其他来源</p></div>

@@ -2,7 +2,7 @@
   const vscode = acquireVsCodeApi();
   const $ = id => document.getElementById(id);
   const send = (command, data = {}) => vscode.postMessage({ command, ...data });
-  let busy = false, ready = false, start, currentUrl;
+  let busy = false, ready = false, pointer, move, moveFrame, frameUrl;
   const size = n => n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(2) + ' GiB' : (n / 1024 ** 2).toFixed(1) + ' MiB';
   const updateControls = () => {
     for (const id of ['load', 'reload', 'choose', 'url', 'phone', 'tablet']) $(id).disabled = busy;
@@ -14,19 +14,42 @@
   document.querySelectorAll('[data-key]').forEach(button => button.addEventListener('click', () => send('input', { action: { type: 'key', key: button.dataset.key } })));
   $('text-form').addEventListener('submit', event => { event.preventDefault(); if ($('text').value) send('input', { action: { type: 'text', text: $('text').value } }); });
   const screen = $('screen');
-  const point = event => { const r = screen.getBoundingClientRect(); return { x: (event.clientX - r.left) / r.width * screen.naturalWidth, y: (event.clientY - r.top) / r.height * screen.naturalHeight }; };
-  screen.addEventListener('pointerdown', event => { if (busy || !ready || event.button !== 0) return; screen.setPointerCapture(event.pointerId); start = { ...point(event), time: performance.now(), pointer: event.pointerId }; });
-  screen.addEventListener('pointercancel', () => { start = undefined; });
-  screen.addEventListener('pointerup', event => {
-    if (!start || start.pointer !== event.pointerId || busy || !ready) { start = undefined; return; }
-    const end = point(event), duration = performance.now() - start.time;
-    const swipe = Math.hypot(end.x - start.x, end.y - start.y) > 10 || duration > 500;
-    send('input', { action: { type: swipe ? 'swipe' : 'tap', x: start.x, y: start.y, x2: end.x, y2: end.y, duration } }); start = undefined;
+  const point = event => {
+    const rect = screen.getBoundingClientRect();
+    return { x: (event.clientX - rect.left) / rect.width * screen.naturalWidth, y: (event.clientY - rect.top) / rect.height * screen.naturalHeight };
+  };
+  const touch = (phase, pos = {}) => send('input', { action: { type: 'pointer', phase, ...pos } });
+  const flushMove = () => {
+    cancelAnimationFrame(moveFrame);
+    if (move) { touch('move', move); move = undefined; }
+  };
+  const cancelTouch = () => {
+    if (pointer === undefined) return;
+    pointer = undefined; move = undefined; cancelAnimationFrame(moveFrame); touch('cancel');
+  };
+  screen.draggable = false;
+  screen.addEventListener('contextmenu', event => event.preventDefault());
+  screen.addEventListener('pointerdown', event => {
+    if (!ready || busy || pointer !== undefined || event.button !== 0 || !screen.naturalWidth) return;
+    pointer = event.pointerId; screen.setPointerCapture(pointer); touch('down', point(event));
   });
+  screen.addEventListener('pointermove', event => {
+    if (event.pointerId !== pointer) return;
+    if (!move) moveFrame = requestAnimationFrame(flushMove);
+    move = point(event);
+  });
+  screen.addEventListener('pointerup', event => {
+    if (event.pointerId !== pointer) return;
+    flushMove(); pointer = undefined; touch('up', point(event));
+  });
+  for (const type of ['pointercancel', 'lostpointercapture']) screen.addEventListener(type, event => { if (event.pointerId === pointer) cancelTouch(); });
+  window.addEventListener('blur', cancelTouch);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) cancelTouch(); });
   screen.addEventListener('keydown', event => { const key = { Enter: 'enter', Backspace: 'delete', Escape: 'back' }[event.key]; if (key && ready && !busy) { event.preventDefault(); send('input', { action: { type: 'key', key } }); } });
   window.addEventListener('message', event => {
     const data = event.data;
     if (data.type === 'state') {
+      if (data.busy || !data.ready) cancelTouch();
       busy = data.busy; ready = data.ready;
       $('filename').textContent = data.source?.name ?? '选择安装包';
       $('source').textContent = data.source?.display ?? '请选择 APK 文件';
@@ -51,9 +74,12 @@
       if (data.transfer?.total) { $('progress').value = Math.min(100, data.transfer.received / data.transfer.total * 100); $('transferred').textContent = `${size(data.transfer.received)} / ${size(data.transfer.total)}`; }
       else { $('progress').removeAttribute('value'); $('transferred').textContent = data.transfer ? `${size(data.transfer.received)} · 总大小未知` : ''; }
     } else if (data.type === 'frame' && ready) {
-      screen.onload = () => { if (!ready || screen.src !== currentUrl) return; $('empty').hidden = true; $('device').hidden = false; };
-      currentUrl = `data:image/png;base64,${data.png}`; screen.src = currentUrl;
+      if (frameUrl) URL.revokeObjectURL(frameUrl);
+      frameUrl = URL.createObjectURL(new Blob([data.bytes], { type: 'image/png' }));
+      screen.onload = () => { if (ready) { $('empty').hidden = true; $('device').hidden = false; } };
+      screen.src = frameUrl;
     }
   });
+  window.addEventListener('pagehide', () => { cancelTouch(); if (frameUrl) URL.revokeObjectURL(frameUrl); });
   send('ready');
 })();

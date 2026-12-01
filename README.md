@@ -10,8 +10,8 @@
 
 1. 下载 [最新版本](https://github.com/serendipitylin0731/apk_server/releases/latest) 的 `.vsix` 文件，在 VS Code 扩展面板菜单中选择 **从 VSIX 安装…**。[历史版本在这里](https://github.com/serendipitylin0731/apk_server/releases)。
 2. 插件首次激活就会检查本机 SDK 和插件缓存。工具和所选 API 的 Google APIs 镜像齐全时直接使用。缺少组件时，按提示选择下载目录、同意 Android 许可，插件随即从 Google 下载缺少的部分，并显示可取消的进度。即使尚未打开 APK 也会开始准备。
-3. 用 VS Code 打开项目文件夹，点击 `.apk` 文件并选择 **加载预览**。插件会启动模拟器、安装 APK 并显示应用画面。如果环境还在准备，预览会等待同一个任务。
-4. 在画面上点击、拖动，或使用 **返回 / 主屏 / 最近应用** 按钮；通过 **手机竖屏 / 平板横屏** 切换预览尺寸。文字输入支持英文、数字和半角符号。
+3. 用 VS Code 打开项目文件夹，点击 `.apk` 文件并选择 **加载预览**。插件会同时启动模拟器和缓存 APK，随后安装并显示应用画面。如果环境还在准备，预览会等待同一个任务。
+4. 在画面上点击、滑动或长按，按住时即可看到应用响应。也可以使用 **返回 / 主屏 / 最近应用** 按钮；通过 **手机竖屏 / 平板横屏** 切换预览尺寸。文字输入支持英文、数字和半角符号。
 5. 用 **选择本地 APK**、**从 URL 下载** 或 **最近使用** 切换安装包。相同 URL 的内容更新后，点击 **重新下载并加载**。
 
 APK 被其他编辑器打开时，选择 **重新打开编辑器的方式… → APK 安装预览**。取消准备后，可在命令面板执行 **APK Preview: 准备 Android 运行环境**。加载失败可执行 **APK Preview: 查看运行日志**。
@@ -27,7 +27,7 @@ APK 被其他编辑器打开时，选择 **重新打开编辑器的方式… →
 | `apkPreview.quickBoot` | `true` | Linux 硬件模式保存 / 恢复快照；Windows 和纯软件模式使用冷启动 |
 | `apkPreview.androidApi` | `35` | Android 系统 API，支持 `30 / 33 / 34 / 35 / 36`；首次选用其他 API 需准备对应环境 |
 | `apkPreview.bootTimeoutSeconds` | `900` | 等待 Android 开机的最长时间，单位：秒 |
-| `apkPreview.frameIntervalMs` | `500` | 每次截图后的等待时间，单位：毫秒 |
+| `apkPreview.frameIntervalMs` | `500` | 空闲时两次截图之间的等待时间（毫秒），触控后会立即刷新 |
 
 例如，Windows 用户可在用户 `settings.json` 中指定 E 盘：
 

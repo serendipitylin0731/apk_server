@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import * as path from 'node:path';
+import { availableParallelism } from 'node:os';
 import { atomicJson, exists, hash, locked, readUrl, transfer } from './io';
 import { Archive, host, parseRepository, selectPackages } from './repository';
 import { Component, components, componentFile, componentPath, Installed, isFile, scanSdk } from './sdk';
@@ -181,10 +182,14 @@ export async function createAvd(runtime: RuntimePaths): Promise<void> {
     if (Number.isSafeInteger(bytes) && bytes > partitionBytes) { partition = size[1] + size[2]; partitionBytes = bytes; }
   }
   await fs.writeFile(path.join(runtime.avdHome, `${runtime.avd}.ini`), `avd.ini.encoding=UTF-8\npath=${avd}\ntarget=android-${runtime.api}\n`);
+  // Preserve the CPU topology expected by existing Quick Boot snapshots.
+  const savedCores = previous.map(ini => /^hw\.cpu\.ncore\s*=\s*([1-9]\d*)\s*$/m.exec(ini)?.[1]).find(Boolean);
+  const cores = process.platform === 'linux' && !runtime.avd.endsWith('_software_v1')
+    ? savedCores || String(Math.min(4, availableParallelism())) : '2';
   const config = {
     'avd.ini.encoding': 'UTF-8', 'AvdId': runtime.avd, 'avd.ini.displayname': 'APK Preview',
     'image.sysdir.1': runtime.image + path.sep, 'abi.type': runtime.abi, 'hw.cpu.arch': runtime.abi === 'arm64-v8a' ? 'arm64' : 'x86_64',
-    'hw.cpu.ncore': '2', 'hw.ramSize': '2048', 'vm.heapSize': '256', 'hw.lcd.width': '720', 'hw.lcd.height': '1280', 'hw.lcd.density': '320',
+    'hw.cpu.ncore': cores, 'hw.ramSize': '2048', 'vm.heapSize': '256', 'hw.lcd.width': '720', 'hw.lcd.height': '1280', 'hw.lcd.density': '320',
     'hw.gpu.enabled': 'yes', 'hw.gpu.mode': 'swiftshader', 'hw.keyboard': 'yes', 'hw.mainKeys': 'no',
     'disk.dataPartition.size': partition, 'showDeviceFrame': 'no', 'fastboot.forceColdBoot': process.platform === 'linux' ? 'no' : 'yes', 'tag.id': 'google_apis', 'tag.display': 'Google APIs'
   };

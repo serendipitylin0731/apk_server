@@ -231,6 +231,21 @@ test('Android session boots in software mode, installs, switches versions and ha
   await session.start('v1.apk', 'phone', text => messages.push(text), signal);
   assert.deepEqual(await session.frame(), png);
   await session.input({ type: 'tap', x: 10, y: 20 }, { width: 720, height: 1280 });
+  const screen = { width: 720, height: 1280 };
+  await Promise.all([
+    session.input({ type: 'pointer', phase: 'down', x: 20, y: 500 }, screen),
+    session.input({ type: 'pointer', phase: 'move', x: 20, y: 464 }, screen),
+    session.input({ type: 'pointer', phase: 'move', x: 20, y: 279.7 }, screen),
+    session.input({ type: 'pointer', phase: 'up', x: 20, y: 272 }, screen)
+  ]);
+  const motions = () => commands.filter(args => args.includes('motionevent')).map(args => args.slice(args.indexOf('motionevent') + 1));
+  assert.deepEqual(motions(), [['DOWN', '20', '500'], ['MOVE', '20', '280'], ['UP', '20', '272']]);
+  await session.input({ type: 'pointer', phase: 'down', x: 22, y: 23 }, screen);
+  await session.cancelTouch();
+  await session.input({ type: 'pointer', phase: 'up', x: 22, y: 23 }, screen);
+  assert.deepEqual(motions().at(-1), ['CANCEL']);
+  await session.input({ type: 'swipe', x: 10, y: 20, x2: 300, y2: 600, duration: 304.72 }, screen);
+  assert.ok(commands.some(args => args.includes('swipe') && args.at(-1) === '305'));
   await session.input({ type: 'text', text: "$(id)'" }, { width: 720, height: 1280 });
   await session.start('v2.apk', 'tablet', text => messages.push(text), signal);
   assert.equal(launches, 1); assert.equal(installs, 3); assert.ok(messages.some(text => text.includes('重置')));

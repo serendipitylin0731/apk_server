@@ -3,7 +3,7 @@
   "displayName": "APK Preview",
   "icon": "media/icon.png",
   "description": "在 VS Code 中安装并交互预览 APK，自动准备 Android 运行环境，支持手机 / 平板与最近使用缓存。",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {
@@ -115,7 +115,7 @@
           "default": 500,
           "minimum": 200,
           "maximum": 5000,
-          "description": "画面刷新间隔（毫秒）。实际帧率受截图和通信耗时影响。"
+          "description": "空闲画面的刷新间隔（毫秒）。触控后立即请求截图，实际刷新速度取决于设备和通信耗时。"
         },
         "apkPreview.androidApi": {
           "type": "number",

@@ -2,7 +2,6 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { ApkCache } from './cache';
 import { AndroidSession, AppInfo } from './android';
-import { createAvd } from './provision';
 import { RuntimeSetup } from './setup';
 import { CacheEntry, cancelled, isCancelled, message, Mode, Progress, Source } from './types';
 import { webviewHtml } from './webview';
@@ -49,6 +48,10 @@ class Preview implements vscode.Disposable {
   private mode: Mode = 'phone';
   private generation = 0;
   private timer?: ReturnType<typeof setTimeout>;
+  private capturing = false;
+  private frameRequested = false;
+  private interactiveUntil = 0;
+  private captureFailures = 0;
   private dimensions = { width: 720, height: 1280 };
   private disposed = false;
   constructor(private readonly context: vscode.ExtensionContext, private readonly output: vscode.OutputChannel, private readonly setup: RuntimeSetup) {}
@@ -59,9 +62,9 @@ class Preview implements vscode.Disposable {
     panel.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] };
     panel.webview.html = webviewHtml(panel.webview, this.context.extensionUri);
     panel.onDidDispose(() => { if (this.panel === panel) { this.panel = undefined; this.dispose(); } });
-    panel.onDidChangeViewState(() => { if (panel.visible && this.ready) { this.startFrames(); } else if (!panel.visible) { this.pauseFrames(); } });
+    panel.onDidChangeViewState(() => { if (panel.visible && this.ready) { this.startFrames(); } else if (this.panel === panel && !panel.visible) { this.pauseFrames(); void this.session?.cancelTouch().catch(e => this.output.appendLine(message(e))); } });
     panel.webview.onDidReceiveMessage((data: unknown) => {
-      if (!data || typeof data !== 'object' || !('command' in data)) { return; }
+      if (this.panel !== panel || !data || typeof data !== 'object' || !('command' in data)) { return; }
       void this.handle(data as Record<string, unknown>).catch(error => { this.error = message(error); this.output.appendLine(this.error); void this.state(); });
     });
     this.abort?.abort(cancelled());
@@ -98,7 +101,12 @@ class Preview implements vscode.Disposable {
       }
       case 'input': {
         if (this.ready && !this.busy && data.action && typeof data.action === 'object') {
-          await this.session?.input(data.action as Parameters<AndroidSession['input']>[0], this.dimensions);
+          const session = this.session;
+          await session?.input(data.action as Parameters<AndroidSession['input']>[0], this.dimensions);
+          if (session && this.session === session) {
+            this.interactiveUntil = performance.now() + 350;
+            this.requestFrame();
+          }
         } break;
       }
     }
@@ -113,7 +121,7 @@ class Preview implements vscode.Disposable {
   private async select(source: Source, load: boolean): Promise<void> {
     this.pauseFrames(); this.ready = false; this.app = undefined; this.error = undefined;
     const root = workspaceRoot(source);
-    if (this.root !== root) { await this.session?.stop(); this.session = undefined; }
+    await this.session?.cancelTouch();
     this.source = source; this.root = root; this.cache = new ApkCache(root); this.history = await this.cache.list();
     await this.state();
     if (load) { await this.load(); }
@@ -138,16 +146,22 @@ class Preview implements vscode.Disposable {
         try {
           progress('正在等待 Android 运行环境就绪');
           const runtime = await this.setup.forPreview(controller.signal);
-          const entry = await this.cache!.get(this.source!, progress, controller.signal, force);
-          this.history = await this.cache!.list(); await this.state();
           const config = vscode.workspace.getConfiguration('apkPreview');
           const sessionKey = JSON.stringify([runtime.sdk, runtime.avdHome, runtime.api, runtime.aapt2, config.get('acceleration'), config.get('bootTimeoutSeconds'), config.get('quickBoot')]);
           if (this.session && this.sessionKey !== sessionKey) { await this.session.stop(); this.session = undefined; }
           if (!this.session) {
-            await createAvd(runtime);
             this.session = new AndroidSession(runtime, { acceleration: config.get('acceleration', 'auto'), bootTimeoutSeconds: config.get('bootTimeoutSeconds', 900), quickBoot: config.get('quickBoot', true) }, line => this.output.appendLine(line));
             this.sessionKey = sessionKey;
           }
+          // Both operations start only after an explicit load. The APK can be
+          // downloaded or verified while Android boots. Join both on failure
+          // before releasing the device or moving on to the next request.
+          const cacheTask = this.cache!.get(this.source!, progress, controller.signal, force);
+          const bootTask = this.session.prepareDevice(this.mode, progress, controller.signal);
+          const [entry] = await Promise.all([cacheTask, bootTask]).catch(async error => {
+            controller.abort(cancelled());
+            await Promise.allSettled([cacheTask, bootTask]); throw error;
+          });
           this.app = await this.session.start(this.cache!.file(entry), this.mode, progress, controller.signal, entry.sha256);
           this.ready = true;
         } finally { subscription.dispose(); }
@@ -165,24 +179,40 @@ class Preview implements vscode.Disposable {
       busy: this.busy, ready: this.ready, error: this.error, app: this.app, mode: this.mode, executionMode: this.session?.executionMode,
       history: this.history.map(entry => ({ id: entry.id, name: entry.source.name, bytes: entry.bytes, lastAccess: entry.lastAccess, current: entry.source.uri === this.source?.uri })) });
   }
-  private pauseFrames(): void { this.generation++; clearTimeout(this.timer); this.timer = undefined; }
-  private startFrames(): void {
-    this.pauseFrames(); const generation = this.generation; let failures = 0;
-    const tick = async () => {
-      if (!this.ready || !this.panel?.visible || !this.session || generation !== this.generation) { return; }
-      try {
-        const png = await this.session.frame();
-        if (generation !== this.generation) { return; }
-        this.dimensions = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
-        await this.panel.webview.postMessage({ type: 'frame', png: png.toString('base64') }); failures = 0;
-      } catch (error) {
-        if (generation !== this.generation || this.disposed) { return; }
-        this.output.appendLine(`画面刷新失败：${message(error)}`);
-        if (++failures >= 3) { this.ready = false; this.error = '无法获取 Android 画面，请查看日志后重新加载。'; await this.session?.stop(); this.session = undefined; await this.state(); return; }
+  private pauseFrames(): void {
+    this.generation++; this.frameRequested = false; this.captureFailures = 0;
+    clearTimeout(this.timer); this.timer = undefined;
+  }
+  private startFrames(): void { this.pauseFrames(); this.requestFrame(); }
+  private requestFrame(): void {
+    if (!this.ready || this.busy || !this.panel?.visible || !this.session) { return; }
+    clearTimeout(this.timer);
+    if (this.capturing) { this.frameRequested = true; return; }
+    this.capturing = true; this.frameRequested = false;
+    void this.capture(this.session, this.panel, this.generation).catch(error => this.output.appendLine(message(error)));
+  }
+  private async capture(session: AndroidSession, panel: vscode.WebviewPanel, generation: number): Promise<void> {
+    try {
+      const png = await session.frame();
+      if (this.generation !== generation || this.panel !== panel) { return; }
+      this.dimensions = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+      const bytes = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
+      await panel.webview.postMessage({ type: 'frame', bytes }); this.captureFailures = 0;
+    } catch (error) {
+      if (generation !== this.generation || this.disposed) { return; }
+      this.output.appendLine(`画面刷新失败：${message(error)}`);
+      if (++this.captureFailures >= 3) {
+        this.ready = false; this.error = '无法获取 Android 画面，请查看日志后重新加载。';
+        this.session = undefined; await session.stop(); await this.state();
       }
-      if (generation === this.generation) { this.timer = setTimeout(() => { void tick(); }, vscode.workspace.getConfiguration('apkPreview').get('frameIntervalMs', 500)); }
-    };
-    void tick();
+    } finally {
+      this.capturing = false;
+      if (this.ready && !this.busy && this.panel?.visible && (this.generation === generation || this.frameRequested)) {
+        const idle = vscode.workspace.getConfiguration('apkPreview').get('frameIntervalMs', 500);
+        const wait = this.frameRequested ? 0 : performance.now() < this.interactiveUntil ? Math.min(idle, 50) : idle;
+        this.timer = setTimeout(() => this.requestFrame(), wait);
+      }
+    }
   }
   dispose(): void {
     void this.shutdown();
