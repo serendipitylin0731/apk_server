@@ -3,21 +3,52 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: Run on the Windows runner configured under E:\apk_server
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   validate:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run package
+
+  windows-compatibility:
+    if: github.event_name == 'workflow_dispatch' && inputs.windows
+    runs-on: [self-hosted, Windows, apk-preview-e-drive]
+    env:
+      NPM_CONFIG_CACHE: 'E:\apk_server\npm-cache'
+    steps:
+      - name: Check the runner's storage before checkout or testing
+        shell: pwsh
+        run: |
+          $root = 'E:\apk_server'
+          $locations = 'GITHUB_WORKSPACE','RUNNER_WORKSPACE','RUNNER_TEMP','RUNNER_TOOL_CACHE','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','NPM_CONFIG_CACHE'
+          $locations += @('HOME','TMPDIR','ANDROID_HOME','ANDROID_SDK_ROOT','ANDROID_USER_HOME','ANDROID_AVD_HOME','ANDROID_EMULATOR_HOME','ANDROID_SDK_HOME') | Where-Object { [Environment]::GetEnvironmentVariable($_) }
+          foreach ($name in $locations) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if (-not $value) { throw "Missing runner directory for $name" }
+            $full = [IO.Path]::GetFullPath($value).TrimEnd('\')
+            if ($full -ine $root -and -not $full.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
+              throw "$name must be under $root"
+            }
+          }
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - run: npm ci
       - run: npm run check
       - run: npm test

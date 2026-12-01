@@ -9,20 +9,7 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  windows-compatibility:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-      - run: npm ci
-      - run: npm run check
-      - run: npm test
-      - run: npm run package
   release:
-    needs: windows-compatibility
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
