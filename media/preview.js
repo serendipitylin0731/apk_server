@@ -29,6 +29,9 @@
     if (pointer === undefined) return;
     pointer = undefined; move = undefined; cancelAnimationFrame(moveFrame); touch('cancel');
   };
+  screen.addEventListener('pointerenter', event => {
+    if (ready && !busy && event.pointerType === 'mouse') send('hover');
+  });
   screen.addEventListener('contextmenu', event => event.preventDefault());
   screen.addEventListener('pointerdown', event => {
     if (!ready || busy || pointer !== undefined || event.button !== 0 || !screen.width) return;

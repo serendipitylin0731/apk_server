@@ -54,6 +54,7 @@ class Preview implements vscode.Disposable {
   private interactiveUntil = 0;
   private captureFailures = 0;
   private previousFrame?: Buffer;
+  private warmDisplay = false;
   private dimensions = { width: 720, height: 1280 };
   private disposed = false;
   constructor(private readonly context: vscode.ExtensionContext, private readonly output: vscode.OutputChannel, private readonly setup: RuntimeSetup) {}
@@ -100,6 +101,12 @@ class Preview implements vscode.Disposable {
           try { if (this.ready) { await this.session?.setMode(mode, this.abort.signal); } this.mode = mode; }
           finally { this.busy = false; this.abort = undefined; await this.state(); if (this.ready) { this.startFrames(); } }
         }); break;
+      }
+      case 'hover': {
+        if (this.ready && !this.busy && this.panel?.visible) {
+          this.session?.startDisplayStream(this.dimensions.width, this.dimensions.height, () => this.requestFrame());
+        }
+        break;
       }
       case 'input': {
         if (this.ready && !this.busy && data.action && typeof data.action === 'object') {
@@ -197,7 +204,7 @@ class Preview implements vscode.Disposable {
     this.generation++; this.frameRequested = false; this.captureFailures = 0; this.previousFrame = undefined;
     clearTimeout(this.timer); this.timer = undefined;
   }
-  private startFrames(): void { this.pauseFrames(); this.requestFrame(); }
+  private startFrames(): void { this.pauseFrames(); this.warmDisplay = true; this.requestFrame(); }
   private requestFrame(): void {
     if (this.disposed || !this.ready || this.busy || !this.panel?.visible || !this.session) { return; }
     clearTimeout(this.timer);
@@ -217,7 +224,13 @@ class Preview implements vscode.Disposable {
       if (this.previousFrame?.equals(png)) { return; }
       if (!stream) { this.dimensions = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) }; }
       const bytes = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
-      if (await panel.webview.postMessage({ type: 'frame', bytes, ...this.dimensions }) && this.generation === generation) { this.previousFrame = png; }
+      if (await panel.webview.postMessage({ type: 'frame', bytes, ...this.dimensions }) && this.generation === generation) {
+        this.previousFrame = png;
+        if (this.warmDisplay) {
+          this.warmDisplay = false;
+          session.startDisplayStream(this.dimensions.width, this.dimensions.height, () => this.requestFrame());
+        }
+      }
     } catch (error) {
       if (generation !== this.generation || this.disposed) { return; }
       this.output.appendLine(`画面刷新失败：${message(error)}`);
