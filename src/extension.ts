@@ -117,7 +117,7 @@ class Preview implements vscode.Disposable {
         if (this.ready && !this.busy && data.action && typeof data.action === 'object') {
           const session = this.session;
           const action = data.action as Parameters<AndroidSession['input']>[0];
-          if (action.type === 'pointer' && action.phase !== 'cancel') {
+          if (action.type === 'wheel' || (action.type === 'pointer' && action.phase !== 'cancel')) {
             session?.startDisplayStream(this.dimensions.width, this.dimensions.height, () => this.requestFrame());
           }
           await session?.input(action, this.dimensions);

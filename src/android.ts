@@ -6,6 +6,7 @@ import * as fs from 'node:fs/promises';
 import { acquireLock, delay } from './io';
 import { run } from './process';
 import { DisplayStream } from './display-stream';
+import { androidKey, canUseInputText, GuestKeyboard, keyboardPackage } from './keyboard';
 import { createAvd, RuntimePaths } from './provision';
 import { prepareSoftwareBoot } from './software-boot';
 import { prepareLinuxGuard } from './linux-guard';
@@ -30,7 +31,8 @@ export function parseBadging(output: string): AppInfo {
   return { packageName, activity, version: /^package:.*?versionName='([^']*)'/m.exec(output)?.[1] ?? '', label: /^application-label(?:-zh-CN)?:'([^']*)'/m.exec(output)?.[1] ?? packageName };
 }
 export function shellQuote(value: string): string { return "'" + value.replace(/'/g, "'\\''") + "'"; }
-interface InputAction { type: string; phase?: string; x?: number; y?: number; x2?: number; y2?: number; duration?: number; key?: string; text?: string }
+interface InputAction { type: string; phase?: string; x?: number; y?: number; x2?: number; y2?: number; deltaX?: number; deltaY?: number; duration?: number; key?: string; text?: string }
+const maxInputTextLength = 4096;
 export class AndroidSession {
   private process?: ChildProcess;
   private serial = '';
@@ -42,8 +44,9 @@ export class AndroidSession {
   private captureController = new AbortController();
   private control = Promise.resolve();
   private stopPromise?: Promise<void>;
-  private pendingMove?: { action: InputAction; done: Promise<void> };
+  private pendingInput?: { action: InputAction; done: Promise<void> };
   private touchDown = false;
+  private keyboard?: GuestKeyboard;
   private booted = false;
   private restoredSnapshot = false;
   private skipSnapshots = false;
@@ -225,17 +228,18 @@ export class AndroidSession {
     this.restoredSnapshot = restoring;
     if (restoring && isWsl) { this.log('WSL 快照已恢复，使用普通截图刷新画面。'); }
   }
-  private async installed(info: AppInfo, sha256: string | undefined, signal: AbortSignal): Promise<boolean> {
+  private async installed(packageName: string, sha256: string | undefined, signal: AbortSignal): Promise<boolean> {
     if (!sha256 || !/^[a-f0-9]{64}$/.test(sha256)) { return false; }
     try {
-      const paths = (await this.adb(['shell', 'pm', 'path', info.packageName], signal)).toString().trim().split(/\r?\n/);
+      const paths = (await this.adb(['shell', 'pm', 'path', packageName], signal)).toString().trim().split(/\r?\n/);
       if (paths.length !== 1 || !/^package:\/[^\r\n]+\.apk$/.test(paths[0])) { return false; }
       const checksum = (await this.adb(['shell', 'sha256sum', shellQuote(paths[0].slice('package:'.length))], signal)).toString();
       return checksum.split(/\s/)[0] === sha256;
     } catch { aborted(signal); return false; }
   }
   private async install(apk: string, info: AppInfo, progress: Progress, signal: AbortSignal, sha256?: string): Promise<AppInfo> {
-    if (await this.installed(info, sha256, signal)) {
+    if (info.packageName === keyboardPackage) { throw new Error('此包名专用于预览设备的键盘组件。'); }
+    if (await this.installed(info.packageName, sha256, signal)) {
       progress('APK 已安装且内容一致，正在直接打开');
     } else {
       progress(`正在安装 ${info.label}${info.version ? ' · ' + info.version : ''}`);
@@ -336,16 +340,33 @@ export class AndroidSession {
     return this.input({ type: 'pointer', phase: 'cancel' }, { width: 1, height: 1 });
   }
   input(action: InputAction, dimensions: { width: number; height: number }): Promise<void> {
-    // Keep at most one unsent move between two edges. Preserve DOWN/UP/CANCEL
-    // order even when the guest is slower than the browser's pointer stream.
-    if (action.type === 'pointer' && action.phase === 'move' && this.pendingMove) {
-      this.pendingMove.action = action; return this.pendingMove.done;
+    // Batch adjacent events while ADB is busy. Key presses and touch edges
+    // always keep their position relative to text, movement and scrolling.
+    const pending = this.pendingInput;
+    const moving = action.type === 'pointer' && action.phase === 'move';
+    if (moving && pending?.action.type === 'pointer') {
+      pending.action = action; return pending.done;
+    }
+    if (action.type === 'text') {
+      if (typeof action.text !== 'string' || !action.text.length || action.text.length > maxInputTextLength) {
+        return Promise.reject(new Error(`每次请输入 1–${maxInputTextLength} 个字符。`));
+      }
+      if (pending?.action.type === 'text' && pending.action.text && pending.action.text.length + action.text.length <= maxInputTextLength) {
+        pending.action = { type: 'text', text: pending.action.text + action.text };
+        return pending.done;
+      }
+    }
+    if (action.type === 'wheel') {
+      if (!Number.isFinite(action.deltaX) || !Number.isFinite(action.deltaY)) { return Promise.reject(new Error('无效的滚动距离。')); }
+      if (pending?.action.type === 'wheel' && pending.action.x === action.x && pending.action.y === action.y) {
+        pending.action = { ...action, deltaX: pending.action.deltaX! + action.deltaX!, deltaY: pending.action.deltaY! + action.deltaY! };
+        return pending.done;
+      }
     }
     const entry = { action, done: this.control };
-    const moving = action.type === 'pointer' && action.phase === 'move';
-    this.pendingMove = moving ? entry : undefined;
+    this.pendingInput = moving || action.type === 'wheel' || action.type === 'text' ? entry : undefined;
     entry.done = this.control.then(() => {
-      if (this.pendingMove === entry) { this.pendingMove = undefined; }
+      if (this.pendingInput === entry) { this.pendingInput = undefined; }
       return this.sendInput(entry.action, dimensions);
     });
     this.control = entry.done.catch(() => undefined); return entry.done;
@@ -356,7 +377,29 @@ export class AndroidSession {
       return String(Math.max(0, Math.min(max - 1, Math.round(value))));
     };
     const args = ['shell', 'input'];
-    if (action.type === 'pointer') {
+    if (action.type === 'wheel') {
+      if (this.touchDown || (!action.deltaX && !action.deltaY)) { return; }
+      const x = coordinate(action.x, dimensions.width), y = coordinate(action.y, dimensions.height);
+      const dx = Math.max(-dimensions.width, Math.min(dimensions.width, action.deltaX!));
+      const dy = Math.max(-dimensions.height, Math.min(dimensions.height, action.deltaY!));
+      if (this.runtime.api >= 35) {
+        // Android's mouse axes are in scroll units. Positive VSCROLL moves
+        // towards the top. Android's default scroll factor is 48 dp per unit.
+        const unit = 48 * Number(profiles[this.screenMode ?? 'phone'].density) / 160;
+        args.push('mouse', 'scroll', x, y, '--axis', 'HSCROLL,' + dx / unit, '--axis', 'VSCROLL,' + -dy / unit);
+      } else {
+        // Earlier input tools only support touch gestures. Leave room for the
+        // entire stroke when a scroll starts at the edge of the display.
+        const stroke = (at: number, delta: number, limit: number) => {
+          const distance = Math.sign(delta) * Math.min(limit - 1, Math.max(32, Math.round(Math.abs(delta))));
+          const end = Math.max(0, Math.min(limit - 1, at - distance));
+          return [String(end + distance), String(end)];
+        };
+        const [x1, x2] = stroke(Number(x), dx, dimensions.width);
+        const [y1, y2] = stroke(Number(y), dy, dimensions.height);
+        args.push('touchscreen', 'swipe', x1, y1, x2, y2, '200');
+      }
+    } else if (action.type === 'pointer') {
       const phase = action.phase;
       if (phase === 'cancel') {
         if (!this.touchDown) { return; }
@@ -376,11 +419,16 @@ export class AndroidSession {
     else if (action.type === 'swipe') {
       args.push('swipe', coordinate(action.x, dimensions.width), coordinate(action.y, dimensions.height), coordinate(action.x2, dimensions.width), coordinate(action.y2, dimensions.height), String(Math.max(100, Math.min(2000, Math.round(Number(action.duration) || 300)))));
     } else if (action.type === 'key') {
-      const code = ({ back: '4', home: '3', recent: '187', enter: '66', delete: '67' } as Record<string, string>)[action.key ?? ''];
-      if (!code) { throw new Error('无效的按键。'); } args.push('keyevent', code);
-    } else if (action.type === 'text') {
-      if (typeof action.text !== 'string' || !/^[\x20-\x7E]{1,200}$/.test(action.text)) { throw new Error('文字输入暂支持 1–200 个英文、数字及半角符号。'); }
+      args.push('keyevent', androidKey(action.key));
+    } else if (action.type === 'text' && typeof action.text === 'string') {
+      if (!canUseInputText(action.text)) {
+        this.keyboard ??= new GuestKeyboard(this.adb.bind(this), this.installed.bind(this));
+        return this.keyboard.commit(action.text, this.captureController.signal);
+      }
       args.push('text', shellQuote(action.text.replace(/ /g, '%s')));
+      try { await this.adb(args, this.captureController.signal); }
+      catch { aborted(this.captureController.signal); throw new Error('Android 文字输入失败。'); }
+      return;
     } else { throw new Error('未知操作。'); }
     await this.adb(args, this.captureController.signal);
   }
@@ -392,6 +440,8 @@ export class AndroidSession {
     await this.releaseLock?.(); this.releaseLock = undefined;
   }
   private async stopEmulator(): Promise<void> {
+    await this.control;
+    this.keyboard = undefined;
     const child = this.process;
     if (child && child.exitCode === null && child.signalCode === null) {
       if (process.platform === 'linux' && this.selectedMode === 'software') {
@@ -448,7 +498,7 @@ export class AndroidSession {
       // Only retry an explicit transport rejection, before Android received
       // the operation. A guest command error or timeout may have side effects.
       if (!this.booted || this.captureController.signal.aborted ||
-          !/^(?:adb: )?error: (?:device offline|device 'emulator-\d+' not found)\s*$/i.test(message(error))) { throw error; }
+          !/^(?:adb: (?:error: )?|error: )(?:device offline|device 'emulator-\d+' not found)\s*$/i.test(message(error))) { throw error; }
       this.log('正在等待预览设备的 ADB 连接恢复');
       await run(this.runtime.adb, [...target, 'wait-for-device'], { signal, timeout: 10000, env: this.env });
       return invoke();

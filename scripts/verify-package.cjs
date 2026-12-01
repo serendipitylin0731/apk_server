@@ -34,6 +34,8 @@ async function verify(file) {
     const guard = standalone('./linux-guard');
     const library = await fs.readFile(path.join(base, 'native/linux-x64/libapk-preview-nodump.so'));
     if (createHash('sha256').update(library).digest('hex') !== guard.linuxGuardSha256) throw new Error('Linux 运行保护文件校验失败。');
+    const keyboard = await fs.readFile(path.join(base, 'native/android/keyboard.apk'));
+    if (createHash('sha256').update(keyboard).digest('hex') !== standalone('./keyboard').keyboardSha256) throw new Error('Android 输入组件校验失败。');
     console.log('VSIX 校验通过：插件图标、入口、页面资源、发布文档及独立运行依赖齐全。');
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 }

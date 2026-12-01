@@ -1,0 +1,74 @@
+import * as path from 'node:path';
+import { delay } from './io';
+import { aborted } from './types';
+
+export const keyboardPackage = 'io.github.apkpreview.keyboard';
+const ime = keyboardPackage + '/.PreviewKeyboard';
+const receiver = "'" + ime + "$CommitReceiver'";
+export const keyboardSha256 = '4545fea4f5ce22aed2a1a7e77741f6ad7cddff726a7c6ff49edaeb1df93b2b2d';
+type Adb = (args: string[], signal?: AbortSignal, timeout?: number) => Promise<Buffer>;
+
+const keys = new Map(Object.entries({
+  back: '4', home: '3', recent: '187', enter: '66', delete: '67',
+  Enter: '66', Backspace: '67', Delete: '112', Escape: '111', Tab: '61',
+  ArrowUp: '19', ArrowDown: '20', ArrowLeft: '21', ArrowRight: '22',
+  Home: '122', End: '123', PageUp: '92', PageDown: '93',
+}));
+
+export function androidKey(key: string | undefined): string {
+  const code = key && keys.get(key);
+  if (!code) { throw new Error('无效的按键。'); }
+  return code;
+}
+
+export function canUseInputText(text: string): boolean {
+  // Android's shell input command rewrites the literal sequence "%s" to a space.
+  return text.length <= 64 && /^[\x20-\x7e]+$/.test(text) && !text.includes('%s');
+}
+
+export class GuestKeyboard {
+  private installed = false;
+  constructor(private readonly adb: Adb, private readonly matchesInstalled: (pkg: string, hash: string, signal: AbortSignal) => Promise<boolean>) {}
+
+  private async ensureInstalled(signal: AbortSignal): Promise<void> {
+    if (this.installed) { return; }
+    if (!await this.matchesInstalled(keyboardPackage, keyboardSha256, signal)) {
+      const file = path.resolve(__dirname, '..', 'native', 'android', 'keyboard.apk');
+      const result = await this.adb(['install', '-r', file], signal, 120_000);
+      if (!/^Success\s*$/m.test(result.toString())) { throw new Error('虚拟设备未能安装插件自带的输入组件。'); }
+    }
+    this.installed = true;
+  }
+
+  async commit(text: string, signal: AbortSignal): Promise<void> {
+    await this.ensureInstalled(signal);
+    const original = (await this.adb(['shell', 'settings', 'get', 'secure', 'default_input_method'], signal)).toString().trim();
+    if (!/^[\w.]+\/[\w.$]+$/.test(original)) { throw new Error('无法识别设备当前输入法。'); }
+    const switching = original !== ime;
+    const enabled = !switching || (await this.adb(['shell', 'ime', 'list', '-s'], signal)).toString().trim().split(/\r?\n/).includes(ime);
+    try {
+      if (!enabled) { await this.adb(['shell', 'ime', 'enable', ime], signal); }
+      if (switching) { await this.adb(['shell', 'ime', 'set', ime], signal); }
+      const data = Buffer.from(text, 'utf8').toString('base64');
+      // The IME can bind after "ime set" returns. Retry only an explicit
+      // no-editor response, never a timeout with an ambiguous commit result.
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const output = await this.adb(['shell', 'am', 'broadcast', '--user', 'current', '--receiver-foreground', '--include-stopped-packages', '-n', receiver, '--es', 'payload', data], signal)
+          .catch(() => { aborted(signal); throw new Error('Android 文字输入失败。'); });
+        const result = /Broadcast completed: result=(\d+)\b/.exec(output.toString())?.[1];
+        if (result === '1') { return; }
+        if (result !== '2') { break; }
+        await delay(60 * (attempt + 1), signal);
+      }
+      throw new Error('请先点击应用中的输入框，再输入文字。');
+    } finally {
+      // Stop/recovery waits for the input queue before saving the device. Use
+      // an independent timeout so cancellation also gives the guest its IME back.
+      if (switching) {
+        // Component names can contain a dollar sign in nested Java classes.
+        try { await this.adb(['shell', 'ime', 'set', "'" + original + "'"], undefined, 5000); }
+        finally { if (!enabled) { await this.adb(['shell', 'ime', 'disable', ime], undefined, 5000); } }
+      }
+    }
+  }
+}

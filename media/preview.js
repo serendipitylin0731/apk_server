@@ -2,24 +2,82 @@
   const vscode = acquireVsCodeApi();
   const $ = id => document.getElementById(id);
   const send = (command, data = {}) => vscode.postMessage({ command, ...data });
+  const expand = $('expand-preview');
+  const setExpanded = value => {
+    document.body.classList.toggle('expanded-preview', value);
+    expand.setAttribute('aria-expanded', String(value));
+    expand.textContent = value ? '还原布局' : '放大预览';
+  };
+  expand.addEventListener('click', () => setExpanded(expand.getAttribute('aria-expanded') !== 'true'));
   let busy = false, ready = false, pointer, move, moveFrame;
   let nextFrame = 0, paintedFrame = 0;
   const size = n => n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(2) + ' GiB' : (n / 1024 ** 2).toFixed(1) + ' MiB';
   const updateControls = () => {
     for (const id of ['load', 'reload', 'choose', 'url', 'phone', 'tablet']) $(id).disabled = busy;
     document.querySelectorAll('#history button').forEach(button => { button.disabled = busy; });
-    document.querySelectorAll('#controls button, #controls input').forEach(element => { element.disabled = busy || !ready; });
+    document.querySelectorAll('#controls button').forEach(element => { element.disabled = busy || !ready; });
   };
   for (const [id, command] of Object.entries({ load: 'load', reload: 'reload', choose: 'choose', url: 'url', cancel: 'cancel', logs: 'logs' })) $(id).addEventListener('click', () => send(command));
   for (const mode of ['phone', 'tablet']) $(mode).addEventListener('click', () => send('mode', { mode }));
   document.querySelectorAll('[data-key]').forEach(button => button.addEventListener('click', () => send('input', { action: { type: 'key', key: button.dataset.key } })));
-  $('text-form').addEventListener('submit', event => { event.preventDefault(); if ($('text').value) send('input', { action: { type: 'text', text: $('text').value } }); });
+  const sendText = text => {
+    if (!ready || busy || !text) return;
+    // 512 full Unicode characters also fit the device transport when every character is a surrogate pair.
+    for (const [part] of text.matchAll(/[\s\S]{1,512}/gu)) {
+      send('input', { action: { type: 'text', text: part } });
+    }
+  };
   const screen = $('screen');
+  const keyboard = $('device-input');
+  const acceptsKeyboard = () => ready && !busy && document.activeElement === keyboard;
+  const deviceKeys = new Set(['Backspace', 'Delete', 'Enter', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']);
+  let composing = false;
+  keyboard.addEventListener('compositionstart', () => { composing = true; });
+  keyboard.addEventListener('compositionend', event => {
+    if (composing && acceptsKeyboard()) sendText(event.data);
+    composing = false;
+    keyboard.value = '';
+  });
+  keyboard.addEventListener('input', event => {
+    if (composing || event.isComposing) return;
+    if (acceptsKeyboard() && !['insertCompositionText', 'insertFromComposition'].includes(event.inputType)) sendText(keyboard.value);
+    keyboard.value = '';
+  });
+  keyboard.addEventListener('keydown', event => {
+    if (!acceptsKeyboard() || composing || event.isComposing || event.keyCode === 229) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !deviceKeys.has(event.key)) return;
+    event.preventDefault();
+    send('input', { action: { type: 'key', key: event.key } });
+  });
+  keyboard.addEventListener('blur', () => { composing = false; keyboard.value = ''; });
   const context = screen.getContext('2d', { alpha: false });
-  const point = event => {
-    const rect = screen.getBoundingClientRect();
+  const point = (event, rect = screen.getBoundingClientRect()) => {
     return { x: (event.clientX - rect.left) / rect.width * screen.width, y: (event.clientY - rect.top) / rect.height * screen.height };
   };
+  let wheel, wheelTimer;
+  const flushWheel = () => {
+    clearTimeout(wheelTimer);
+    if (wheel && (wheel.deltaX || wheel.deltaY)) send('input', { action: wheel });
+    wheel = undefined;
+  };
+  screen.addEventListener('wheel', event => {
+    if (!ready || busy || pointer !== undefined || event.ctrlKey || event.metaKey) return;
+    const rect = screen.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    event.preventDefault();
+    // Trackpads use CSS pixels. Some mice use lines or whole pages.
+    const mode = event.deltaMode;
+    let dx = event.deltaX, dy = event.deltaY;
+    if (event.shiftKey && !dx) { dx = dy; dy = 0; }
+    if (!wheel) {
+      wheel = { type: 'wheel', deltaX: 0, deltaY: 0 };
+      wheelTimer = setTimeout(flushWheel, 45);
+    }
+    Object.assign(wheel, point(event, rect));
+    const linePixels = 16;
+    wheel.deltaX += dx * (mode === 2 ? rect.width : mode === 1 ? linePixels : 1) * screen.width / rect.width;
+    wheel.deltaY += dy * (mode === 2 ? rect.height : mode === 1 ? linePixels : 1) * screen.height / rect.height;
+  }, { passive: false });
   const touch = (phase, pos = {}) => send('input', { action: { type: 'pointer', phase, ...pos } });
   const flushMove = () => {
     cancelAnimationFrame(moveFrame);
@@ -35,7 +93,14 @@
   screen.addEventListener('contextmenu', event => event.preventDefault());
   screen.addEventListener('pointerdown', event => {
     if (!ready || busy || pointer !== undefined || event.button !== 0 || !screen.width) return;
-    pointer = event.pointerId; screen.setPointerCapture(pointer); touch('down', point(event));
+    event.preventDefault();
+    flushWheel();
+    const rect = screen.getBoundingClientRect();
+    // The OS anchors its candidate window to the focused text control.
+    keyboard.style.left = (event.clientX - rect.left) + 'px';
+    keyboard.style.top = (event.clientY - rect.top) + 'px';
+    keyboard.focus({ preventScroll: true });
+    pointer = event.pointerId; screen.setPointerCapture(pointer); touch('down', point(event, rect));
   });
   screen.addEventListener('pointermove', event => {
     if (event.pointerId !== pointer) return;
@@ -47,14 +112,21 @@
     flushMove(); pointer = undefined; touch('up', point(event));
   });
   for (const type of ['pointercancel', 'lostpointercapture']) screen.addEventListener(type, event => { if (event.pointerId === pointer) cancelTouch(); });
-  window.addEventListener('blur', cancelTouch);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) cancelTouch(); });
-  screen.addEventListener('keydown', event => { const key = { Enter: 'enter', Backspace: 'delete', Escape: 'back' }[event.key]; if (key && ready && !busy) { event.preventDefault(); send('input', { action: { type: 'key', key } }); } });
+  const cancelInteraction = () => {
+    cancelTouch();
+    clearTimeout(wheelTimer); wheel = undefined;
+    if (document.activeElement === keyboard) keyboard.blur();
+  };
+  window.addEventListener('blur', cancelInteraction);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) cancelInteraction(); });
   window.addEventListener('message', event => {
     const data = event.data;
     if (data.type === 'state') {
-      if (data.busy || !data.ready) cancelTouch();
+      expand.hidden = !data.ready;
+      if (!data.ready) setExpanded(false);
       busy = data.busy; ready = data.ready;
+      keyboard.disabled = busy || !ready;
+      if (busy || !ready) cancelInteraction();
       $('filename').textContent = data.source?.name ?? '选择安装包';
       $('source').textContent = data.source?.display ?? '请选择 APK 文件';
       $('error').hidden = !data.error; $('error').textContent = data.error ?? '';
@@ -90,6 +162,6 @@
       }).catch(() => { /* Keep the last complete frame until the next capture. */ });
     }
   });
-  window.addEventListener('pagehide', cancelTouch);
+  window.addEventListener('pagehide', cancelInteraction);
   send('ready');
 })();

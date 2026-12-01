@@ -7,6 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const Module = require('node:module');
 const { performance } = require('node:perf_hooks');
+const { crc32 } = require('node:zlib');
 const { chromium } = require('playwright-core');
 const project = path.resolve(process.env.PREVIEW_PROJECT || path.join(__dirname, '../..'));
 const version = require(path.join(project, 'package.json')).version;
@@ -14,6 +15,80 @@ const apk = path.resolve(process.argv[2]);
 const baseline = version === '0.4.1';
 const noOp = { dispose() {} };
 const file = (fsPath) => ({ scheme: 'file', fsPath, path: fsPath, toString: () => 'file://' + fsPath });
+
+async function exercisePreviewSize(page) {
+  await page.locator('header img.logo').evaluate(img => img.decode());
+  const screen = page.locator('#screen');
+  const initial = (await screen.boundingBox()).width;
+  assert.ok(initial > 400, `portrait preview is ${initial}px wide at 1280×960`);
+  const expand = page.locator('#expand-preview');
+  await expand.click();
+  await page.waitForFunction(width =>
+    document.querySelector('#expand-preview').getAttribute('aria-expanded') === 'true' &&
+    document.querySelector('#screen').getBoundingClientRect().width > width + 1, initial);
+  const expanded = (await screen.boundingBox()).width;
+  await expand.click();
+  await page.waitForFunction(width =>
+    document.querySelector('#expand-preview').getAttribute('aria-expanded') === 'false' &&
+    Math.abs(document.querySelector('#screen').getBoundingClientRect().width - width) < 1, initial);
+  return { portraitWidthPx: initial, expandedWidthPx: expanded };
+}
+
+async function exerciseDesktopInput(page, color, origin) {
+  const screen = page.locator('#screen');
+  await screen.scrollIntoViewIfNeeded();
+  const rect = await screen.boundingBox();
+  const x = rect.x + rect.width / 2;
+  await page.mouse.click(x, rect.y + rect.height / 2);
+  await color([0x31, 0x69, 0x44]); // Android field received the tap.
+  const expectText = async (value) => {
+    const crc = crc32(Buffer.from(value, 'utf8'));
+    try {
+      await color([(crc >>> 16) & 255, (crc >>> 8) & 255, crc & 255]);
+    } catch (cause) {
+      throw new Error('Android text field did not display ' + JSON.stringify(value), { cause });
+    }
+  };
+  await page.keyboard.type('Rail 7');
+  await expectText('Rail 7');
+
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send('Input.imeSetComposition', { text: 'nihao', selectionStart: 5, selectionEnd: 5 });
+    await cdp.send('Input.imeSetComposition', { text: '你好', selectionStart: 2, selectionEnd: 2 });
+    await cdp.send('Input.insertText', { text: '你好' });
+  } finally {
+    await cdp.detach();
+  }
+  await expectText('Rail 7你好');
+
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+  await page.evaluate(() => navigator.clipboard.writeText(' /车票 42!'));
+  await page.keyboard.press('Control+v');
+  await expectText('Rail 7你好 /车票 42!');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('Backspace');
+  await expectText('Rail 7你好 /车票 4!');
+  await page.keyboard.press('Delete');
+  await expectText('Rail 7你好 /车票 4');
+
+  await page.mouse.move(x, rect.y + rect.height * 0.8);
+  const offsets = [];
+  for (const direction of [1, 1, -1, -1]) {
+    for (let i = 0; i < 4; i++) await page.mouse.wheel(0, direction * 80);
+    const position = await page.waitForFunction(({ previous, direction }) => {
+      const pixel = window.probePixel();
+      if (!pixel || Math.abs(pixel[0] - 0x35) > 2) return false;
+      const offset = (Math.round(pixel[1] / 8) << 8) + pixel[2];
+      if (previous === undefined || direction * (offset - previous) > 16) return { offset };
+      return false;
+    }, { previous: offsets.at(-1), direction }, { timeout: 10000, polling: 20 });
+    offsets.push((await position.jsonValue()).offset);
+    await position.dispose();
+  }
+  return offsets;
+}
+
 async function main() {
   const work = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-gesture-device-'));
   const browser = await chromium.launch({
@@ -28,11 +103,14 @@ async function main() {
       res.setHeader('content-type', 'text/html');
       return res.end(html);
     }
-    if (!['/media/preview.js', '/media/preview.css'].includes(req.url)) {
+    const mime = {
+      '/media/preview.js': 'application/javascript', '/media/preview.css': 'text/css', '/media/icon.png': 'image/png'
+    }[req.url];
+    if (!mime) {
       res.statusCode = 404;
       return res.end();
     }
-    res.setHeader('content-type', req.url.endsWith('.js') ? 'application/javascript' : 'text/css');
+    res.setHeader('content-type', mime);
     res.end(await fs.readFile(path.join(project, req.url.slice(1))));
   });
   const result = { baseline, version, interactionFrames: 0 };
@@ -97,6 +175,20 @@ async function main() {
     await page.exposeFunction('toHost', (msg) => receive?.(msg));
     await page.addInitScript(() => {
       window.acquireVsCodeApi = () => ({ postMessage: (msg) => window.toHost(msg) });
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      window.probePixel = () => {
+        const failure = document.querySelector('#error');
+        if (failure && !failure.hidden && failure.textContent) throw new Error(failure.textContent);
+        const img = document.querySelector('#screen');
+        if (!img || img.closest('[hidden]')) return;
+        const w = img instanceof HTMLCanvasElement ? img.width : img.naturalWidth;
+        const h = img instanceof HTMLCanvasElement ? img.height : img.naturalHeight;
+        if (!w || !h) return;
+        ctx.drawImage(img, Math.floor(w / 2), Math.floor(h / 4), 1, 1, 0, 0, 1, 1);
+        return ctx.getImageData(0, 0, 1, 1).data;
+      };
     });
     const activate = () => extension.activate({
       subscriptions: [],
@@ -157,19 +249,8 @@ async function main() {
     const color = async (expected, timeout = 10000) => {
       await page.waitForFunction(
         (value) => {
-          const failure = document.querySelector('#error');
-          if (failure && !failure.hidden && failure.textContent) throw new Error(failure.textContent);
-          const img = document.querySelector('#screen');
-          if (!img || img.closest('[hidden]')) return false;
-          const w = img instanceof HTMLCanvasElement ? img.width : img.naturalWidth;
-          const h = img instanceof HTMLCanvasElement ? img.height : img.naturalHeight;
-          if (!w || !h) return false;
-          const canvas = document.createElement('canvas');
-          canvas.width = canvas.height = 1;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, Math.floor(w / 2), Math.floor(h / 4), 1, 1, 0, 0, 1, 1);
-          const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
-          return value.some(rgb => [r, g, b].every((v, i) => Math.abs(v - rgb[i]) < 10));
+          const pixel = window.probePixel();
+          return pixel && value.some(rgb => rgb.every((v, i) => Math.abs(pixel[i] - v) < 10));
         },
         Array.isArray(expected[0]) ? expected : [expected],
         { timeout, polling: 20 }
@@ -185,6 +266,7 @@ async function main() {
     await color(blue, 240000);
     result.firstAppFrameMs = Math.round(performance.now() - start);
     console.log('Cold start', result.firstAppFrameMs);
+    if (!process.env.PREVIEW_PROJECT) result.layout = await exercisePreviewSize(page);
     const target = page.locator('#screen');
     await target.scrollIntoViewIfNeeded();
     const box = await target.boundingBox(),
@@ -261,6 +343,10 @@ async function main() {
     await color([blue, green, pink, orange], 120000);
     result.reopenToFrameMs = Math.round(performance.now() - reopenAt);
     result.requestedQuickBoot = messages.includes('正在恢复 Android 设备快照');
+    if (!process.env.PREVIEW_PROJECT) {
+      result.wheelOffsetsDownDownUpUpPx = await exerciseDesktopInput(page, color, origin);
+      result.directInput = ['typing', 'Chinese IME', 'paste', 'cursor', 'backspace', 'delete'];
+    }
     console.log('DEVICE_RESULT', JSON.stringify(result));
     if (process.env.GITHUB_STEP_SUMMARY)
       await fs.appendFile(

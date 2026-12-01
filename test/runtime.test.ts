@@ -187,7 +187,7 @@ test('Android session boots in software mode, installs, switches versions and ha
     finish(code = 0) { this.exitCode = code; this.emit('close', code); }
     kill() { this.finish(); return true; }
   }
-  let simulateOffline = false;
+  let offlineMessage = '';
   let emulator: Child | undefined; let launches = 0; let installs = 0; let forcedDowngrade = false; let activityStarts = 0;
   const commands: string[][] = [];
   const png = Buffer.alloc(24); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png); png.writeUInt32BE(720, 16); png.writeUInt32BE(1280, 20);
@@ -199,7 +199,7 @@ test('Android session boots in software mode, installs, switches versions and ha
         if (args.includes('-accel-check')) { child.stderr.write('No KVM available'); child.finish(1); return; }
         launches++; emulator = child; assert.equal(options.env.ANDROID_I_WANT_MY_TCG, 'yes'); assert.ok(args.includes('off')); return;
       } else if (file === 'fixture-adb') {
-        if (simulateOffline && args.includes('screencap')) { simulateOffline = false; child.stderr.write('error: device offline'); child.finish(1); return; }
+        if (offlineMessage && args.includes('screencap')) { child.stderr.write(offlineMessage); offlineMessage = ''; child.finish(1); return; }
         if (args.some(arg => arg.includes('setprop pm.dexopt.'))) child.stdout.write('skip\n');
         else if (args.includes('getprop')) child.stdout.write('1\n');
         else if (args.includes('pm') && args.includes('path')) child.stdout.write('package:/data/app/example/base.apk\n');
@@ -231,12 +231,27 @@ test('Android session boots in software mode, installs, switches versions and ha
   const messages: string[] = [];
   const signal = new AbortController().signal;
   await session.start('v1.apk', 'phone', text => messages.push(text), signal);
-  simulateOffline = true;
-  assert.deepEqual(await session.frame(), png);
+  for (const message of ['error: device offline', 'adb: device offline']) {
+    offlineMessage = message;
+    assert.deepEqual(await session.frame(), png);
+  }
   assert.ok(commands.some(args => args.includes('wait-for-device')));
   assert.equal(launches, 1);
   await session.input({ type: 'tap', x: 10, y: 20 }, { width: 720, height: 1280 });
   const screen = { width: 720, height: 1280 };
+  const wheel = { type: 'wheel', x: 100, y: 200, deltaX: 0, deltaY: 40 };
+  await Promise.all([session.input(wheel, screen), session.input({ ...wheel, deltaX: 48, deltaY: 56 }, screen)]);
+  const wheelCommands = () => commands.filter(args => args.includes('scroll')).map(args => args.slice(args.indexOf('mouse')));
+  assert.deepEqual(wheelCommands(), [['mouse', 'scroll', '100', '200', '--axis', 'HSCROLL,0.5', '--axis', 'VSCROLL,-1']]);
+  await assert.rejects(session.input({ ...wheel, deltaY: NaN }, screen), /滚动距离/);
+  const startTyping = commands.length;
+  await Promise.all([
+    session.input({ type: 'text', text: 'tick' }, screen),
+    session.input({ type: 'text', text: 'et' }, screen),
+    session.input({ type: 'key', key: 'ArrowLeft' }, screen),
+    session.input({ type: 'text', text: '1' }, screen)
+  ]);
+  assert.deepEqual(commands.slice(startTyping).map(args => args.slice(-2)), [['text', "'ticket'"], ['keyevent', '21'], ['text', "'1'"]]);
   await Promise.all([
     session.input({ type: 'pointer', phase: 'down', x: 20, y: 500 }, screen),
     session.input({ type: 'pointer', phase: 'move', x: 20, y: 464 }, screen),
@@ -246,6 +261,8 @@ test('Android session boots in software mode, installs, switches versions and ha
   const motions = () => commands.filter(args => args.includes('motionevent')).map(args => args.slice(args.indexOf('motionevent') + 1));
   assert.deepEqual(motions(), [['DOWN', '20', '500'], ['MOVE', '20', '280'], ['UP', '20', '272']]);
   await session.input({ type: 'pointer', phase: 'down', x: 22, y: 23 }, screen);
+  await session.input(wheel, screen);
+  assert.equal(wheelCommands().length, 1, 'wheel input must not interrupt a touch gesture');
   await session.cancelTouch();
   await session.input({ type: 'pointer', phase: 'up', x: 22, y: 23 }, screen);
   assert.deepEqual(motions().at(-1), ['CANCEL']);
@@ -272,6 +289,8 @@ test('Android session boots in software mode, installs, switches versions and ha
   assert.ok(commands.some(args => args.includes('user-rotation') && args.includes('lock') && args.at(-1) === '1'));
   runtime.api = 30;
   await session.setMode('phone');
+  await session.input({ type: 'wheel', x: 0, y: 0, deltaX: 0, deltaY: 144 }, screen);
+  assert.ok(commands.some(args => args.slice(-7).join(' ') === 'touchscreen swipe 0 144 0 0 200'));
   assert.ok(commands.some(args => args.includes('set-user-rotation') && args.includes('lock') && args.at(-1) === '0'));
   assert.ok(commands.some(args => args.includes(shellQuote("$(id)'"))));
   assert.ok(commands.filter(args => args.includes('fixture-adb')).every(args => args[1] === '-P'));
