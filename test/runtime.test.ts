@@ -13,6 +13,7 @@ import { Provisioner, createAvd } from '../src/provision';
 import { extractZip, safeZipPath } from '../src/zip';
 import { AndroidSession, parseBadging, profiles, shellQuote } from '../src/android';
 import { run } from '../src/process';
+import { WindowsSoftwareRuntime } from '../src/windows-tcg';
 import * as softwareBoot from '../src/software-boot';
 import * as linuxGuard from '../src/linux-guard';
 import { mockHttp, packageXml, repositoryXml, zip } from './helpers';
@@ -177,6 +178,8 @@ test('child command execution supports cancellation, timeout, and nonzero exits'
 test('Android session boots in software mode, installs, switches versions and handles input without rebooting', async t => {
   const guard = mock.method(linuxGuard, 'prepareLinuxGuard', async (_file: string, env: NodeJS.ProcessEnv) => env);
   t.after(() => guard.mock.restore());
+  const prepared = mock.method(WindowsSoftwareRuntime.prototype, 'ensure', async () => 'fixture-emulator');
+  t.after(() => prepared.mock.restore());
   const bootProfile = mock.method(softwareBoot, 'prepareSoftwareBoot', async () => 'software-ramdisk.img');
   t.after(() => { bootProfile.mock.restore(); });
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-session-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -241,7 +244,7 @@ test('Android session boots in software mode, installs, switches versions and ha
   assert.ok(!commands.some(args => args.includes('force-stop')), 'reopening identical content must preserve the running app');
   await session.start('changed.apk', 'tablet', text => messages.push(text), signal, 'e'.repeat(64));
   assert.equal(installs, 4, 'same package with changed content must still install');
-  if (process.platform === 'linux') {
+  if (process.platform === 'linux' || process.platform === 'win32') {
     assert.ok(commands.some(args => args.includes('-ramdisk') && args.includes('software-ramdisk.img')));
     assert.ok(commands.some(args => args.includes('root')), 'software boot configures only its private guest');
     assert.ok(commands.some(args => args.some(arg => arg.includes('setprop pm.dexopt.first-boot skip'))));

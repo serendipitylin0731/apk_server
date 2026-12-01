@@ -1,0 +1,22 @@
+--- a/windows/src/setjmp.asm
++++ b/windows/src/setjmp.asm
+@@ -52,6 +52,6 @@
+         mov [rcx]      , rdx      ; RDX	Volatile	Second integer argument
+-        mov [rcx+0x8]  , r8       ; R8	Volatile	Third integer argument
+-        mov [rcx+0x10] , r9       ; R9	Volatile	Fourth integer argument
++        mov [rcx+0x8]  , r13      ; R13 Nonvolatile Must be preserved by callee
++        mov [rcx+0x10] , r14      ; R14 Nonvolatile Must be preserved by callee
+         mov [rcx+0x18] , r10      ; R10 Volatile	Must be preserved as needed by caller; used in syscall/sysret instructions
+         mov [rcx+0x20] , r11      ; R11 Volatile	Must be preserved as needed by caller; used in syscall/sysret instructions ;
+         mov [rcx+0x28] , r12      ; R12	Nonvolatile	Must be preserved by callee
+@@ -85,8 +85,8 @@
+         ;; Next we restore the registers.
+         mov rax, rdx              ; Return value (param 2) from longjmp
+         mov rdx, [rcx]            ; RDX	Volatile	Second integer argument
+-        mov r8,  [rcx+0x8]        ; R8	Volatile	Third integer argument
+-        mov r9,  [rcx+0x10]       ; R9	Volatile	Fourth integer argument
++        mov r13, [rcx+0x8]        ; R13 Nonvolatile Must be preserved by callee
++        mov r14, [rcx+0x10]       ; R14 Nonvolatile Must be preserved by callee
+         mov r10, [rcx+0x18]       ; R10 Volatile	Must be preserved as needed by caller; used in syscall/sysret instructions
+         mov r11, [rcx+0x20]       ; R11 Volatile	Must be preserved as needed by caller; used in syscall/sysret instructions ;
+         mov r12, [rcx+0x28]       ; R12	Nonvolatile	Must be preserved by callee

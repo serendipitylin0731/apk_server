@@ -9,7 +9,7 @@ async function verify(file) {
   try {
     await require('../dist/zip').extractZip(file, directory);
     const base = path.join(directory, 'extension');
-    for (const filename of ['dist/extension.js', 'dist/software-boot.js', 'dist/linux-guard.js', 'native/linux-x64/libapk-preview-nodump.so', 'native/linux-x64/no-crash-dump.c', 'media/preview.js', 'media/preview.css', 'package.json', 'readme.md', 'changelog.md', 'docs/linux-startup.md']) {
+    for (const filename of ['dist/extension.js', 'dist/software-boot.js', 'dist/windows-tcg.js', 'dist/linux-guard.js', 'native/linux-x64/libapk-preview-nodump.so', 'native/linux-x64/no-crash-dump.c', 'media/preview.js', 'media/preview.css', 'package.json', 'readme.md', 'changelog.md', 'docs/linux-startup.md', 'docs/windows-software-runtime.md', 'third_party/windows-tcg/COPYING', 'third_party/windows-tcg/NOTICE.md', 'third_party/windows-tcg/source.patch']) {
       const stat = await fs.stat(path.join(base, filename));
       if (!stat.size) throw new Error(`安装包包含空文件：${filename}`);
     }

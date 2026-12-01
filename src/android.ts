@@ -5,6 +5,7 @@ import * as fs from 'node:fs/promises';
 import { acquireLock, delay } from './io';
 import { run } from './process';
 import { createAvd, RuntimePaths } from './provision';
+import { WindowsSoftwareRuntime } from './windows-tcg';
 import { prepareSoftwareBoot } from './software-boot';
 import { prepareLinuxGuard } from './linux-guard';
 import { aborted, message, Mode, Progress } from './types';
@@ -128,7 +129,7 @@ export class AndroidSession {
     this.env.ADB_SERVER_SOCKET = `tcp:localhost:${this.serverPort}`;
     // This unattended runtime must not wait for the SDK's metrics consent UI.
     let ramdisk: string | undefined;
-    if (software && process.platform === 'linux') {
+    if (software && (process.platform === 'linux' || process.platform === 'win32')) {
       try { ramdisk = await prepareSoftwareBoot(this.runtime.image, this.runtime.api, progress, signal, this.runtime.androidHome); }
       catch (error) { aborted(signal); this.log(`启动优化配置不可用，使用官方启动配置：${message(error)}`); }
     }
@@ -137,11 +138,18 @@ export class AndroidSession {
       ...(software ? ['-cores', '2'] : []), ...(ramdisk ? ['-ramdisk', ramdisk] : []), '-accel', software ? 'off' : 'on'];
     if (software) { this.env.ANDROID_I_WANT_MY_TCG = 'yes'; }
     else { delete this.env.ANDROID_I_WANT_MY_TCG; }
+    let executable = this.runtime.emulator;
+    if (software && process.platform === 'win32') {
+      executable = await new WindowsSoftwareRuntime(this.runtime).ensure(progress, signal);
+      this.env.ANDROID_EMULATOR_LAUNCHER_DIR = path.resolve(path.dirname(executable), '..', '..');
+      const searchKey = Object.keys(this.env).find(key => key.toLowerCase() === 'path') ?? 'PATH';
+      this.env[searchKey] = [this.env.ANDROID_EMULATOR_LAUNCHER_DIR, path.join(this.env.ANDROID_EMULATOR_LAUNCHER_DIR, 'lib64'), this.env[searchKey] ?? ''].join(path.delimiter);
+    }
     this.log(`启动 Android ${this.runtime.api} (${this.runtime.abi}), ${software ? '纯软件模式' : '硬件加速'}，设备 ${this.serial}`);
     progress(restoring ? '正在恢复 Android 设备快照' : software ? '正在启动 Android（软件兼容模式，首次启动较慢）' : '正在启动 Android（硬件加速）');
     await run(this.runtime.adb, ['-P', String(this.serverPort), 'start-server'], { env: this.env, signal });
     aborted(signal);
-    this.process = spawn(this.runtime.emulator, args, { env: this.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    this.process = spawn(executable, args, { env: this.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let spawnError: Error | undefined;
     this.process.on('error', error => { spawnError = error; });
     const output = (chunk: Buffer) => { const line = chunk.toString(); this.diagnostics = (this.diagnostics + line).slice(-12_000); this.log(line); };
@@ -225,7 +233,7 @@ export class AndroidSession {
       if (!/Success/.test(installed)) { throw new Error(`APK 安装失败：${installed}`); }
     }
     progress('正在启动应用');
-    const launched = (await this.adb(['shell', 'am', 'start', '-W', '-n', `${info.packageName}/${info.activity}`], signal, 120_000)).toString();
+    const launched = (await this.adb(['shell', 'am', 'start', '-W', '-n', shellQuote(`${info.packageName}/${info.activity}`)], signal, 120_000)).toString();
     const status = /^Status:\s*(\S+)/im.exec(launched)?.[1].toLowerCase();
     if (/Error:|Exception/i.test(launched) || (status && status !== 'ok' && status !== 'timeout')) { throw new Error(`应用启动失败：${launched}`); }
     if (status === 'timeout') {

@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="example.apkpreview.smoke" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <application android:label="APK Preview Smoke" android:theme="@android:style/Theme.Material.Light.DarkActionBar" android:debuggable="true" android:allowBackup="false">
+        <activity android:name=".PreviewActivities$Main" android:exported="true" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".PreviewActivities$Details" android:exported="false" />
+    </application>
+</manifest>

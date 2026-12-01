@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import childProcess from 'node:child_process';
 import net from 'node:net';
 import { AndroidSession, AndroidOptions, isAccelerationFailure } from '../src/android';
+import { WindowsSoftwareRuntime } from '../src/windows-tcg';
 import * as softwareBoot from '../src/software-boot';
 import * as linuxGuard from '../src/linux-guard';
 
@@ -17,6 +18,8 @@ async function fixture(t: TestContext, scenario: Scenario, acceleration: Android
   const avdHome = path.join(root, 'avd'); await fs.mkdir(path.join(avdHome, 'preview.avd'), { recursive: true });
   if (scenario.snapshotFailure || scenario.nativeColdFallback) { const snapshots = path.join(avdHome, 'preview.avd', 'snapshots', 'default_boot'); await fs.mkdir(snapshots, { recursive: true }); await fs.writeFile(path.join(snapshots, 'snapshot.pb'), 'fixture'); }
   const controller = new AbortController();
+  const prepared = mock.method(WindowsSoftwareRuntime.prototype, 'ensure', async () => 'fixture-emulator.exe');
+  t.after(() => prepared.mock.restore());
   const bootProfile = mock.method(softwareBoot, 'prepareSoftwareBoot', async () => undefined);
   const guard = mock.method(linuxGuard, 'prepareLinuxGuard', async (_file: string, env: NodeJS.ProcessEnv) => env);
   t.after(() => guard.mock.restore());

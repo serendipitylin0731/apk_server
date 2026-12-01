@@ -7,3 +7,4 @@ import './acceleration.test';
 import './software-boot.test';
 import './linux-guard.test';
 import './activation.test';
+import './windows-tcg.test';
