@@ -9,6 +9,7 @@ const Module = require('node:module');
 const { performance } = require('node:perf_hooks');
 const { crc32 } = require('node:zlib');
 const { chromium } = require('playwright-core');
+const { DOMParser } = require('@xmldom/xmldom');
 const project = path.resolve(process.env.PREVIEW_PROJECT || path.join(__dirname, '../..'));
 const version = require(path.join(project, 'package.json')).version;
 const apk = path.resolve(process.argv[2]);
@@ -34,7 +35,21 @@ async function exercisePreviewSize(page) {
   return { portraitWidthPx: initial, expandedWidthPx: expanded };
 }
 
-async function exerciseDesktopInput(page, color, origin) {
+async function inspectAndroidEditor(session) {
+  const snapshot = '/data/local/tmp/apk-preview-probe-ui.xml';
+  await session.adb(['shell', 'uiautomator', 'dump', snapshot], undefined, 12000);
+  const xml = await session.adb(['shell', 'cat', snapshot], undefined, 3000);
+  const nodes = new DOMParser().parseFromString(xml.toString(), 'application/xml').getElementsByTagName('node');
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes.item(i);
+    if (node.getAttribute('class') === 'android.widget.EditText') {
+      return { text: node.getAttribute('text'), focused: node.getAttribute('focused'), bounds: node.getAttribute('bounds') };
+    }
+  }
+  return { missing: true, packages: [...new Set(Array.from(nodes, node => node.getAttribute('package')))] };
+}
+
+async function exerciseDesktopInput(page, color, origin, session) {
   const screen = page.locator('#screen');
   await screen.scrollIntoViewIfNeeded();
   const rect = await screen.boundingBox();
@@ -48,6 +63,8 @@ async function exerciseDesktopInput(page, color, origin) {
     } catch (cause) {
       throw new Error('Android text field did not display ' + JSON.stringify(value), { cause });
     }
+    const editor = await inspectAndroidEditor(session);
+    assert.equal(editor.text, value, 'text from Android accessibility');
   };
   await page.keyboard.type('Rail 7');
   await expectText('Rail 7');
@@ -97,7 +114,8 @@ async function main() {
   });
   const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
   const messages = [];
-  let editor, receive, html, extension, origin;
+  let editor, receive, html, extension, origin, preview;
+  const inputActions = [];
   const server = http.createServer(async (req, res) => {
     if (req.url === '/') {
       res.setHeader('content-type', 'text/html');
@@ -172,7 +190,13 @@ async function main() {
   try {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     origin = 'http://127.0.0.1:' + server.address().port;
-    await page.exposeFunction('toHost', (msg) => receive?.(msg));
+    await page.exposeFunction('toHost', (msg) => {
+      if (msg.command === 'input') {
+        inputActions.push(msg.action);
+        if (inputActions.length > 18) inputActions.shift();
+      }
+      return receive?.(msg);
+    });
     await page.addInitScript(() => {
       window.acquireVsCodeApi = () => ({ postMessage: (msg) => window.toHost(msg) });
       const canvas = document.createElement('canvas');
@@ -190,12 +214,17 @@ async function main() {
         return ctx.getImageData(0, 0, 1, 1).data;
       };
     });
-    const activate = () => extension.activate({
-      subscriptions: [],
-      extensionUri: file(project),
-      globalStorageUri: file(path.join(work, 'settings')),
-      globalState: { get: () => undefined, update: async () => {} }
-    });
+    const activate = () => {
+      const subscriptions = [];
+      extension.activate({
+        subscriptions,
+        extensionUri: file(project),
+        globalStorageUri: file(path.join(work, 'settings')),
+        globalState: { get: () => undefined, update: async () => {} }
+      });
+      // Access the isolated ADB connection solely to inspect the real test app.
+      preview = subscriptions.find(item => typeof item.bind === 'function' && typeof item.shutdown === 'function');
+    };
     activate();
     const open = async (source) => {
       let disposePanel;
@@ -344,7 +373,7 @@ async function main() {
     result.reopenToFrameMs = Math.round(performance.now() - reopenAt);
     result.requestedQuickBoot = messages.includes('正在恢复 Android 设备快照');
     if (!process.env.PREVIEW_PROJECT) {
-      result.wheelOffsetsDownDownUpUpPx = await exerciseDesktopInput(page, color, origin);
+      result.wheelOffsetsDownDownUpUpPx = await exerciseDesktopInput(page, color, origin, preview.session);
       result.directInput = ['typing', 'Chinese IME', 'paste', 'cursor', 'backspace', 'delete'];
     }
     console.log('DEVICE_RESULT', JSON.stringify(result));
@@ -356,6 +385,18 @@ async function main() {
   } catch (error) {
     console.error('Partial measurements:', JSON.stringify(result));
     console.error('Recent progress:', messages.slice(-6));
+    console.error('Recent host input:', JSON.stringify(inputActions));
+    console.error('Browser diagnostics:', await page.evaluate(() => ({
+      focused: document.activeElement?.id,
+      focusedTag: document.activeElement?.tagName,
+      textBuffer: document.querySelector('#device-input')?.value,
+      pixel: Array.from(window.probePixel() || [])
+    })).catch(e => e.message));
+    if (preview?.session) {
+      console.error('Android editor:', await inspectAndroidEditor(preview.session).catch(e => e.message));
+      const probeLog = await preview.session.adb(['shell', 'logcat', '-d', '-v', 'brief', '-s', 'ApkPreviewProbe:I'], undefined, 4000).catch(e => e.message);
+      console.error('Android probe events:', probeLog.toString().trim().split('\n').slice(-12).join('\n'));
+    }
     console.error(
       'Webview error:',
       await page

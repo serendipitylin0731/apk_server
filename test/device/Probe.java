@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.util.Log;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.EditText;
@@ -32,7 +33,10 @@ public final class Probe extends Activity implements TextWatcher {
         editor.setSingleLine(true);
         editor.setShowSoftInputOnFocus(false);
         editor.setOnTouchListener((v, event) -> {
-            if (event.getActionMasked() == MotionEvent.ACTION_UP) target.setBackgroundColor(0xff316944);
+            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                target.setBackgroundColor(0xff316944);
+                Log.i("ApkPreviewProbe", "editor tap, focused=" + editor.isFocused());
+            }
             return false;
         });
         editor.addTextChangedListener(this);
@@ -53,6 +57,7 @@ public final class Probe extends Activity implements TextWatcher {
                 // Encode the offset; leave space between high byte values to tolerate color rounding.
                 int high = (y >>> 8) * 8;
                 target.setBackgroundColor(0xff350000 | (high << 8) | (y & 255));
+                Log.i("ApkPreviewProbe", "scrolled to " + y);
             }
         });
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -64,6 +69,7 @@ public final class Probe extends Activity implements TextWatcher {
         CRC32 crc = new CRC32();
         crc.update(value.toString().getBytes(StandardCharsets.UTF_8));
         target.setBackgroundColor(0xff000000 | (int) crc.getValue());
+        Log.i("ApkPreviewProbe", "text=" + value + " crc=" + Long.toHexString(crc.getValue()));
     }
     @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
     @Override public void afterTextChanged(Editable value) {}
