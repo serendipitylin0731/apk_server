@@ -9,6 +9,7 @@ import type * as vscode from 'vscode';
 import { componentFile, componentPath, components } from '../src/sdk';
 import * as sdk from '../src/sdk';
 import { host } from '../src/repository';
+import { acquireLock } from '../src/io';
 import { mockHttp, packageXml, repositoryXml, zip } from './helpers';
 import type { RuntimeSetup } from '../src/setup';
 
@@ -41,9 +42,17 @@ test('startup activation prepares Android before opening an APK, including in an
   let picking: Promise<void>, opened: () => void;
   const nextPicker = () => { picking = new Promise<void>(resolve => { opened = resolve; }); };
   const disposable = { dispose() {} };
+  const focusListeners = new Set<(state: { focused: boolean }) => void>();
+  let waitingForFocus: (() => void) | undefined;
+  const stateOfWindow = { focused: true };
   const api = {
     Uri: { file }, ProgressLocation: { Notification: 15 },
     window: {
+      state: stateOfWindow,
+      onDidChangeWindowState: (listener: (state: { focused: boolean }) => void) => {
+        focusListeners.add(listener); waitingForFocus?.();
+        return { dispose: () => focusListeners.delete(listener) };
+      },
       createOutputChannel: () => ({ ...disposable, appendLine() {} }),
       registerCustomEditorProvider: () => disposable,
       showOpenDialog: (options: { title: string; canSelectFolders: boolean }) => {
@@ -118,11 +127,40 @@ test('startup activation prepares Android before opening an APK, including in an
   assert.deepEqual(await setup.forPreview(new AbortController().signal), ready);
   assert.equal(folders.length, 2); assert.equal(urls.length, 2);
 
+  await t.test('an inactive window rechecks after focus and waits for an ongoing shared SDK migration', async () => {
+    setup.dispose(); state.clear(); stateOfWindow.focused = false;
+    const waiting = new Promise<void>(resolve => { waitingForFocus = resolve; });
+    setup = activate(); await waiting; waitingForFocus = undefined;
+    assert.equal(folders.length, 2);
+    const target = path.join(global, 'runtime', `${process.platform}-${process.arch}-api35`);
+    const release = await acquireLock(target + '.lock');
+    try {
+      stateOfWindow.focused = true;
+      for (const listener of focusListeners) { listener(stateOfWindow); }
+      // The folder picker must stay closed throughout the other writer's copy.
+      await new Promise(resolve => setTimeout(resolve, 700));
+      assert.equal(folders.length, 2);
+      await fs.cp(ready.sdk, path.join(target, 'sdk'), { recursive: true });
+    } finally { await release(); }
+    const shared = await setup.forPreview(new AbortController().signal);
+    assert.equal(shared.sdk, path.join(target, 'sdk'));
+    assert.equal(urls.length, 2); assert.equal(folders.length, 2); assert.equal(focusListeners.size, 0);
+    await fs.rm(target, { recursive: true });
+  });
+  await t.test('closing an old download prompt picks up the SDK another window finished', async () => {
+    setup.dispose(); state.clear(); nextPicker();
+    setup = activate(); await picking!;
+    // Simulate the other window persisting its selected directory.
+    state.set('runtime-directory', selected); pick();
+    assert.deepEqual(await setup.forPreview(new AbortController().signal), ready);
+    assert.equal(urls.length, 2); assert.equal(folders.length, 3);
+  });
+
   const systemImage = path.join(external, componentPath('system-images', 35, abi));
   await fs.mkdir(systemImage, { recursive: true }); await fs.writeFile(path.join(systemImage, 'system.img'), 'existing');
   state.clear(); setup.dispose(); setup = activate();
   const existing = await setup.forPreview(new AbortController().signal);
   assert.equal(existing.sdk, external); assert.ok(existing.androidHome.startsWith(global + path.sep));
-  assert.equal(folders.length, 2); assert.equal(urls.length, 2); assert.deepEqual(errors, []);
+  assert.equal(folders.length, 3); assert.equal(urls.length, 2); assert.deepEqual(errors, []);
   setup.dispose(); await extension.deactivate();
 });

@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import * as path from 'node:path';
-import { atomicJson, hash, locked, readUrl, transfer } from './io';
+import { atomicJson, exists, hash, locked, readUrl, transfer } from './io';
 import { Archive, host, parseRepository, selectPackages } from './repository';
 import { Component, components, componentFile, componentPath, Installed, isFile, scanSdk } from './sdk';
 import { extractZip } from './zip';
@@ -69,6 +69,15 @@ export class Provisioner {
       for (const kind of components) { installed[kind] ??= found[kind]; }
     }
     return { installed, missing: components.filter(kind => !installed[kind]) };
+  }
+  // A sibling extension host may be copying or installing this exact runtime.
+  // Only join an existing writer lock. A fresh install must not create a
+  // download directory until the user has chosen one.
+  async inspectBeforePrompt(api: number, signal: AbortSignal): Promise<Inventory> {
+    aborted(signal);
+    const lock = this.directory(api) + '.lock';
+    if (await exists(lock)) { return locked(lock, signal, () => this.inspect(api), Infinity); }
+    return this.inspect(api);
   }
   async ensure(api: number, progress: Progress, signal?: AbortSignal): Promise<RuntimePaths> {
     const runtime = await this.prepare(api, progress, signal);

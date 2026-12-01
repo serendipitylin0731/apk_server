@@ -1,10 +1,22 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
-import { hash } from './io';
+import { delay, hash } from './io';
 import { defaultRuntimeRoot, Provisioner, RuntimePaths } from './provision';
 import { Archive } from './repository';
 import { componentNames, systemSdkRoots } from './sdk';
 import { aborted, cancelled, isCancelled, message, Progress } from './types';
+
+async function waitForFocusedWindow(signal: AbortSignal): Promise<void> {
+  aborted(signal);
+  if (vscode.window.state.focused) { return; }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => { subscription.dispose(); reject(signal.reason); };
+    const subscription = vscode.window.onDidChangeWindowState(state => {
+      if (state.focused) { signal.removeEventListener('abort', onAbort); subscription.dispose(); resolve(); }
+    });
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 export class RuntimeSetup implements vscode.Disposable {
   private pending?: Promise<void>;
@@ -64,22 +76,45 @@ export class RuntimeSetup implements vscode.Disposable {
     const sdks = systemSdkRoots();
     const originalRoot = root;
     const provisioner = () => new Provisioner(workspaces, (packages, total) => this.consent(packages, total, root, signal), root, root === originalRoot ? sdks : [...sdks, path.join(originalRoot, `${process.platform}-${process.arch}-api${api}`, 'sdk')]);
-    const inventory = await provisioner().inspect(api);
+    let inventory = await provisioner().inspect(api);
+    if (inventory.missing.length) {
+      if (!manual) {
+        await waitForFocusedWindow(signal);
+        // Windows activated by the same VSIX install can start a few ticks
+        // apart. Give the window with a reusable workspace SDK time to claim
+        // the install lock before presenting a download prompt.
+        await delay(400, signal);
+      }
+      root = configured || this.context.globalState.get<string>('runtime-directory') || root;
+      inventory = await provisioner().inspectBeforePrompt(api, signal);
+    }
     aborted(signal);
     if (inventory.missing.length) {
       const missing = inventory.missing.map(kind => componentNames[kind]).join('、');
+      this.output.appendLine(`Android API ${api} 在 ${root} 缺少 ${missing}，等待确认下载目录。`);
+      let chosenRoot: string | undefined;
       if (configured) {
         const action = await vscode.window.showInformationMessage(`Android API ${api} 缺少 ${missing}。`, { modal: true, detail: '运行环境将下载到已设置的目录：' + configured }, '使用此目录');
-        if (!action) { throw cancelled(); }
+        if (action) { chosenRoot = configured; }
       } else {
         const chosen = await vscode.window.showOpenDialog({ title: `Android API ${api} 缺少 ${missing}，请选择运行环境下载目录`,
           defaultUri: vscode.Uri.file(root), canSelectFolders: true, canSelectFiles: false, canSelectMany: false, openLabel: '使用此目录' });
-        if (!chosen?.length) { throw cancelled(); }
-        if (!['file', 'vscode-remote'].includes(chosen[0].scheme) || !path.isAbsolute(chosen[0].fsPath)) { throw new Error('请选择扩展宿主上的文件夹。'); }
-        root = chosen[0].fsPath;
+        if (chosen?.length) {
+          if (!['file', 'vscode-remote'].includes(chosen[0].scheme) || !path.isAbsolute(chosen[0].fsPath)) { throw new Error('请选择扩展宿主上的文件夹。'); }
+          chosenRoot = chosen[0].fsPath;
+        }
       }
       aborted(signal);
-      if (!configured) { await this.context.globalState.update('runtime-directory', root); }
+      if (chosenRoot) {
+        root = chosenRoot;
+        if (!configured) { await this.context.globalState.update('runtime-directory', root); }
+      } else {
+        // A native folder dialog can stay open while another window finishes
+        // setup. Closing it should reuse the completed SDK if one now exists.
+        root = configured || this.context.globalState.get<string>('runtime-directory') || root;
+        inventory = await provisioner().inspectBeforePrompt(api, signal);
+        if (inventory.missing.length) { throw cancelled(); }
+      }
     }
     aborted(signal);
     const provision = provisioner();
