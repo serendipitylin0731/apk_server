@@ -1,3 +1,4 @@
+import { Component, components } from './sdk';
 import { DOMParser } from '@xmldom/xmldom';
 
 export interface Archive {
@@ -49,9 +50,15 @@ export function parseRepository(xml: string, base: string, platform = process.pl
   }
   return packages;
 }
-export function selectPackages(repository: Archive[], images: Archive[], api: number, abi: string): Archive[] {
-  const newest = (prefix: string) => repository.filter(p => p.packagePath.startsWith(prefix)).sort((a, b) => b.packagePath.localeCompare(a.packagePath, 'en', { numeric: true }))[0];
-  const result = [repository.find(p => p.packagePath === 'platform-tools'), repository.find(p => p.packagePath === 'emulator'), newest('build-tools;'), images.find(p => p.packagePath === `system-images;android-${api};google_apis;${abi}`)];
-  if (result.some(p => !p)) { throw new Error(`官方仓库没有完整的 Android ${api} / ${abi} 稳定运行环境，请切换 Android API 后重试。`); }
-  return result as Archive[];
+export function selectPackages(repository: Archive[], images: Archive[], api: number, abi: string, needed: readonly Component[] = components): Archive[] {
+  return needed.map(kind => {
+    let pkg: Archive | undefined;
+    if (kind === 'system-images') { pkg = images.find(p => p.packagePath === `system-images;android-${api};google_apis;${abi}`); }
+    else if (kind === 'build-tools') {
+      pkg = repository.filter(p => /^build-tools;\d+\.\d+\.\d+$/.test(p.packagePath))
+        .sort((a, b) => b.packagePath.localeCompare(a.packagePath, 'en', { numeric: true }))[0];
+    } else { pkg = repository.find(p => p.packagePath === kind); }
+    if (!pkg) { throw new Error(`官方仓库没有完整的 Android ${api} / ${abi} 运行环境，缺少 ${kind}。`); }
+    return pkg;
+  });
 }

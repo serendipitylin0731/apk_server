@@ -26,11 +26,11 @@ export async function delay(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 // A real filesystem lock also serializes separate VS Code extension hosts.
-export async function locked<T>(directory: string, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
-  const release = await acquireLock(directory, signal);
+export async function locked<T>(directory: string, signal: AbortSignal | undefined, task: () => Promise<T>, timeoutMs = 60_000): Promise<T> {
+  const release = await acquireLock(directory, signal, timeoutMs);
   try { return await task(); } finally { await release(); }
 }
-export async function acquireLock(directory: string, signal?: AbortSignal): Promise<() => Promise<void>> {
+export async function acquireLock(directory: string, signal?: AbortSignal, timeoutMs = 60_000): Promise<() => Promise<void>> {
   await fs.mkdir(path.dirname(directory), { recursive: true });
   const start = Date.now();
   while (true) {
@@ -48,7 +48,7 @@ export async function acquireLock(directory: string, signal?: AbortSignal): Prom
       const stat = await fs.stat(directory).catch(() => undefined);
       if (stat && Date.now() - stat.mtimeMs > 30_000) { await fs.rm(directory, { recursive: true, force: true }); continue; }
     }
-    if (Date.now() - start > 60_000) { throw new Error('另一个 VS Code 窗口正在更新缓存或运行环境，请稍后重试。'); }
+    if (Date.now() - start > timeoutMs) { throw new Error('另一个 VS Code 窗口正在更新缓存或运行环境，请稍后重试。'); }
     await delay(150, signal);
   }
   try { await fs.writeFile(path.join(directory, 'owner.json'), JSON.stringify({ pid: process.pid })); }

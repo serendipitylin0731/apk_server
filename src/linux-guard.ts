@@ -9,9 +9,9 @@ const filename = 'libapk-preview-nodump.so';
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 export async function prepareLinuxGuard(emulator: string, env: NodeJS.ProcessEnv, signal?: AbortSignal,
-  source = path.resolve(__dirname, '..', 'native', 'linux-x64', filename)): Promise<NodeJS.ProcessEnv> {
+  source = path.resolve(__dirname, '..', 'native', 'linux-x64', filename), stateDirectory?: string): Promise<NodeJS.ProcessEnv> {
   aborted(signal);
-  const directory = path.join(path.dirname(emulator), 'lib64'), target = path.join(directory, filename);
+  const directory = path.join(stateDirectory ?? path.dirname(emulator), 'lib64'), target = path.join(directory, filename);
   await fs.mkdir(directory, { recursive: true });
   await locked(`${target}.lock`, signal, async () => {
     try { if (digest(await fs.readFile(target)) === linuxGuardSha256) { return; } } catch { /* prepare owned runtime copy */ }

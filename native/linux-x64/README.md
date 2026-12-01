@@ -11,7 +11,7 @@ write large process dumps into the Windows C drive, even when the emulator and
 workspace are on another drive.
 
 The prebuilt x86-64 library is checked by SHA-256 before it is copied to the
-managed SDK. Its required glibc versions are 2.2.5 and 2.3.4, below the Android
+extension's private Android state directory. Its required glibc versions are 2.2.5 and 2.3.4, below the Android
 SDK's supported Linux baseline. Users do not need a compiler. To rebuild as a
 maintainer, compile to a temporary file, atomically rename it, and update the
 checksum in `src/linux-guard.ts`:

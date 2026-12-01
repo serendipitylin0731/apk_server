@@ -12,7 +12,7 @@ export function webviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri): 
 <div class="source-actions"><button id="choose">选择本地 APK</button><button id="url">从 URL 下载</button></div>
 <button id="load" class="primary">加载预览</button><button id="reload" class="quiet" hidden>重新下载并加载</button>
 <div id="progress-area" hidden role="status" aria-live="polite"><div class="progress-header"><span id="stage"></span><button id="cancel" class="quiet">取消</button></div><progress id="progress" max="100"></progress><span id="transferred"></span></div>
-<div id="error" class="error" role="alert" hidden></div><div id="notice" class="notice">Android 运行环境只需准备一次，所有项目共用。已有环境时无需再次下载。</div>
+<div id="error" class="error" role="alert" hidden></div><div id="notice" class="notice">插件会在激活时检查 Android 环境。需要重新准备时，在命令面板运行「APK Preview: 准备 Android 运行环境」。</div>
 <div class="section-title recent-title">最近使用 <span id="cache-count">0 / 5</span></div><div id="history" class="history"></div>
 <footer>缓存保存在工作区 <code>.apk_server</code><br>第 6 个安装包会替换最久未使用的缓存。</footer></aside>
 <section class="preview"><div class="toolbar"><div class="segmented" role="group" aria-label="设备模式"><button id="phone" aria-pressed="true">▯ 手机竖屏</button><button id="tablet" aria-pressed="false">▭ 平板横屏</button></div><span id="status"><i></i>等待加载</span></div>

@@ -57,7 +57,7 @@ export class AndroidSession {
       aborted(signal);
       const temp = path.join(this.runtime.androidHome, 'temp'); await fs.mkdir(temp, { recursive: true });
       this.env = { ...this.env, TEMP: temp, TMP: temp, TMPDIR: temp };
-      if (process.platform === 'linux') { this.env = await prepareLinuxGuard(this.runtime.emulator, this.env, signal); }
+      if (process.platform === 'linux') { this.env = await prepareLinuxGuard(this.runtime.emulator, this.env, signal, undefined, this.runtime.androidHome); }
       this.runtimeReady = true;
     }
     const info = parseBadging((await run(this.runtime.aapt2, ['dump', 'badging', apk], { signal, env: this.env })).toString());
@@ -129,7 +129,7 @@ export class AndroidSession {
     // This unattended runtime must not wait for the SDK's metrics consent UI.
     let ramdisk: string | undefined;
     if (software && process.platform === 'linux') {
-      try { ramdisk = await prepareSoftwareBoot(this.runtime.image, this.runtime.api, progress, signal); }
+      try { ramdisk = await prepareSoftwareBoot(this.runtime.image, this.runtime.api, progress, signal, this.runtime.androidHome); }
       catch (error) { aborted(signal); this.log(`启动优化配置不可用，使用官方启动配置：${message(error)}`); }
     }
     const args = ['-avd', this.activeAvd, '-port', String(port), '-no-window', '-no-metrics', '-no-audio', '-no-boot-anim',

@@ -84,11 +84,11 @@ export function optimizeSoftwareRamdisk(input: Buffer): Buffer {
   return encodeRamdisk(frames);
 }
 
-export async function prepareSoftwareBoot(image: string, api: number, progress: Progress, signal?: AbortSignal): Promise<string | undefined> {
+export async function prepareSoftwareBoot(image: string, api: number, progress: Progress, signal?: AbortSignal, stateDirectory = image): Promise<string | undefined> {
   // This profile is validated against Android 15's ART service. Keep other
   // Android versions on their official default boot policy until validated.
   if (api !== 35) { return undefined; }
-  const source = path.join(image, 'ramdisk.img'), target = path.join(image, 'apk-preview-software-ramdisk-v1.img');
+  const source = path.join(image, 'ramdisk.img'), target = path.join(stateDirectory, 'apk-preview-software-ramdisk-v1.img');
   return locked(`${target}.lock`, signal, async () => {
     aborted(signal);
     progress('正在优化软件设备首次启动');

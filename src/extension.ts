@@ -2,9 +2,8 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { ApkCache } from './cache';
 import { AndroidSession, AppInfo } from './android';
-import { defaultRuntimeRoot, Provisioner } from './provision';
-import { Archive } from './repository';
-import { hash } from './io';
+import { createAvd } from './provision';
+import { RuntimeSetup } from './setup';
 import { CacheEntry, cancelled, isCancelled, message, Mode, Progress, Source } from './types';
 import { webviewHtml } from './webview';
 
@@ -52,7 +51,7 @@ class Preview implements vscode.Disposable {
   private timer?: ReturnType<typeof setTimeout>;
   private dimensions = { width: 720, height: 1280 };
   private disposed = false;
-  constructor(private readonly context: vscode.ExtensionContext, private readonly output: vscode.OutputChannel) {}
+  constructor(private readonly context: vscode.ExtensionContext, private readonly output: vscode.OutputChannel, private readonly setup: RuntimeSetup) {}
   bind(panel: vscode.WebviewPanel, source: Source): void {
     this.disposed = false;
     const previous = this.panel; this.panel = panel;
@@ -137,18 +136,15 @@ class Preview implements vscode.Disposable {
           reporter.report({ message: text, increment: Math.max(0, next - percent) }); percent = next;
         };
         try {
+          progress('正在等待 Android 运行环境就绪');
+          const runtime = await this.setup.forPreview(controller.signal);
           const entry = await this.cache!.get(this.source!, progress, controller.signal, force);
           this.history = await this.cache!.list(); await this.state();
           const config = vscode.workspace.getConfiguration('apkPreview');
-          const configured = config.get<string>('runtimeDirectory', '').trim();
-          if (configured && !path.isAbsolute(configured)) { throw new Error('运行环境目录必须使用绝对路径。'); }
-          const savedRoot = this.context.globalState.get<string>('runtime-directory');
-          const runtimeRoot = configured || savedRoot || await defaultRuntimeRoot(this.context.globalStorageUri.fsPath);
-          if (!configured && !savedRoot) { await this.context.globalState.update('runtime-directory', runtimeRoot); }
-          const runtime = await new Provisioner(this.root!, (packages, total) => this.consent(packages, total, runtimeRoot), runtimeRoot).ensure(config.get<number>('androidApi', 35), progress, controller.signal);
-          const sessionKey = `${runtime.sdk}:${config.get('acceleration')}:${config.get('bootTimeoutSeconds')}:${config.get('quickBoot')}`;
+          const sessionKey = JSON.stringify([runtime.sdk, runtime.avdHome, runtime.api, runtime.aapt2, config.get('acceleration'), config.get('bootTimeoutSeconds'), config.get('quickBoot')]);
           if (this.session && this.sessionKey !== sessionKey) { await this.session.stop(); this.session = undefined; }
           if (!this.session) {
+            await createAvd(runtime);
             this.session = new AndroidSession(runtime, { acceleration: config.get('acceleration', 'auto'), bootTimeoutSeconds: config.get('bootTimeoutSeconds', 900), quickBoot: config.get('quickBoot', true) }, line => this.output.appendLine(line));
             this.sessionKey = sessionKey;
           }
@@ -162,22 +158,6 @@ class Preview implements vscode.Disposable {
       this.busy = false; this.abort = undefined;
       this.history = await this.cache.list(); await this.state();
       if (this.ready) { this.startFrames(); }
-    }
-  }
-  private async consent(packages: Archive[], total: number, directory: string): Promise<boolean> {
-    const licenses = [...new Set(packages.map(pkg => pkg.license))];
-    const key = `license-${hash(licenses.join('\n'))}`;
-    if (this.context.globalState.get<boolean>(key)) { return true; }
-    const detail = `将从 Google 官方仓库下载约 ${(total / 1024 ** 3).toFixed(2)} GiB 的运行环境，只需准备一次，后续工作区共同复用。需要至少 10 GiB 可用空间。\n\n保存位置：${directory}\n\n包含：${packages.map(pkg => pkg.name).join('、')}。\n\n首次使用需阅读并同意 Android SDK 和系统镜像许可。`;
-    while (true) {
-      const result = await vscode.window.showInformationMessage('下载 Android 运行环境', { modal: true, detail }, '阅读许可全文', '同意许可并下载');
-      if (result === '同意许可并下载') { await this.context.globalState.update(key, true); return true; }
-      if (result !== '阅读许可全文') { return false; }
-      const document = await vscode.workspace.openTextDocument({ content: licenses.join('\n\n──────────\n\n'), language: 'plaintext' });
-      await vscode.window.showTextDocument(document, { preview: true, viewColumn: vscode.ViewColumn.Beside });
-      const accepted = await vscode.window.showInformationMessage('请阅读打开的 Android 许可全文，阅读完成后可同意并下载运行环境。', '同意许可并下载', '取消');
-      if (accepted === '同意许可并下载') { await this.context.globalState.update(key, true); return true; }
-      return false;
     }
   }
   private async state(): Promise<void> {
@@ -223,8 +203,13 @@ async function askUrl(): Promise<Source | undefined> {
 let preview: Preview | undefined;
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel('APK Preview');
-  preview = new Preview(context, output);
-  context.subscriptions.push(output, preview, vscode.window.registerCustomEditorProvider(viewType, {
+  const setup = new RuntimeSetup(context, output);
+  preview = new Preview(context, output, setup);
+  context.subscriptions.push(output, preview, setup,
+    vscode.commands.registerCommand('apkPreview.prepareRuntime', () => setup.start(true)),
+    vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('apkPreview.runtimeDirectory') || event.affectsConfiguration('apkPreview.androidApi')) { setup.reconfigure(); }
+    }), vscode.window.registerCustomEditorProvider(viewType, {
     openCustomDocument: async uri => ({ uri, dispose() {} }),
     resolveCustomEditor: async (document, panel) => { preview!.bind(panel, fromUri(document.uri)); }
   }, { supportsMultipleEditorsPerDocument: false, webviewOptions: { retainContextWhenHidden: true } }),
@@ -240,5 +225,6 @@ export function activate(context: vscode.ExtensionContext): void {
       preview!.bind(panel, source);
     } catch (error) { await vscode.window.showErrorMessage(message(error)); }
   }), vscode.commands.registerCommand('apkPreview.logs', () => output.show(true)));
+  void setup.start();
 }
 export function deactivate(): Promise<void> | undefined { return preview?.shutdown(); }

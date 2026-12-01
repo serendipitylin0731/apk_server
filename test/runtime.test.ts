@@ -49,7 +49,10 @@ test('automatic provisioning downloads, verifies, extracts and creates AVD witho
     [base + 'build.zip']: { body: archives[2] }, [images + 'image.zip']: { body: archives[3] }
   }, calls); t.after(() => mocked.mock.restore());
   let consents = 0;
-  const provision = new Provisioner(root, async (packages, total) => { consents++; assert.equal(packages.length, 4); assert.equal(total, archives.reduce((n, b) => n + b.length, 0)); return true; });
+  const provision = new Provisioner(root, async (packages, total) => { consents++;
+    if (consents === 1) { assert.equal(packages.length, 4); assert.equal(total, archives.reduce((n, b) => n + b.length, 0)); }
+    else { assert.deepEqual(packages.map(p => p.packagePath), ['emulator']); assert.equal(total, archives[1].length); }
+    return true; });
   const runtime = await provision.ensure(35, () => undefined);
   assert.equal(await fs.readFile(runtime.adb, 'utf8'), 'adb'); assert.equal(await fs.readFile(runtime.aapt2, 'utf8'), 'aapt2');
   assert.ok((await fs.stat(runtime.emulator)).isFile(), 'emulator/emulator must resolve to the executable, not the containing directory');
@@ -106,11 +109,19 @@ test('automatic provisioning downloads, verifies, extracts and creates AVD witho
     assert.equal(await fs.readFile(runtime.adb, 'utf8'), 'adb');
     assert.equal(calls.length, 6);
   });
-  await t.test('a directory at the cached executable path forces a clean rebuild', async () => {
+  await t.test('switching Android API reuses managed host tools and requests only the new image', async () => {
+    const inventory = await provision.inspect(34);
+    assert.deepEqual(inventory.missing, ['system-images']);
+    assert.equal(inventory.installed.emulator, path.dirname(runtime.emulator));
+    assert.equal(calls.length, 6); assert.equal(consents, 1);
+  });
+  await t.test('repair downloads only the damaged component and preserves the virtual device', async () => {
+    const userdata = path.join(runtime.avdHome, runtime.avd + '.avd', 'userdata-marker'); await fs.writeFile(userdata, 'existing');
     await fs.rm(runtime.emulator); await fs.mkdir(runtime.emulator);
     const rebuilt = await provision.ensure(35, () => undefined);
     assert.ok((await fs.stat(rebuilt.emulator)).isFile());
-    assert.equal(consents, 2); assert.equal(calls.length, 12);
+    assert.equal(consents, 2); assert.equal(calls.length, 8);
+    assert.equal(await fs.readFile(userdata, 'utf8'), 'existing');
   });
 });
 test('ZIP extraction preserves supported file metadata and rejects unsafe paths', async t => {
