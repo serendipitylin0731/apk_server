@@ -187,6 +187,7 @@ test('Android session boots in software mode, installs, switches versions and ha
     finish(code = 0) { this.exitCode = code; this.emit('close', code); }
     kill() { this.finish(); return true; }
   }
+  let simulateOffline = false;
   let emulator: Child | undefined; let launches = 0; let installs = 0; let forcedDowngrade = false; let activityStarts = 0;
   const commands: string[][] = [];
   const png = Buffer.alloc(24); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png); png.writeUInt32BE(720, 16); png.writeUInt32BE(1280, 20);
@@ -198,6 +199,7 @@ test('Android session boots in software mode, installs, switches versions and ha
         if (args.includes('-accel-check')) { child.stderr.write('No KVM available'); child.finish(1); return; }
         launches++; emulator = child; assert.equal(options.env.ANDROID_I_WANT_MY_TCG, 'yes'); assert.ok(args.includes('off')); return;
       } else if (file === 'fixture-adb') {
+        if (simulateOffline && args.includes('screencap')) { simulateOffline = false; child.stderr.write('error: device offline'); child.finish(1); return; }
         if (args.some(arg => arg.includes('setprop pm.dexopt.'))) child.stdout.write('skip\n');
         else if (args.includes('getprop')) child.stdout.write('1\n');
         else if (args.includes('pm') && args.includes('path')) child.stdout.write('package:/data/app/example/base.apk\n');
@@ -229,7 +231,10 @@ test('Android session boots in software mode, installs, switches versions and ha
   const messages: string[] = [];
   const signal = new AbortController().signal;
   await session.start('v1.apk', 'phone', text => messages.push(text), signal);
+  simulateOffline = true;
   assert.deepEqual(await session.frame(), png);
+  assert.ok(commands.some(args => args.includes('wait-for-device')));
+  assert.equal(launches, 1);
   await session.input({ type: 'tap', x: 10, y: 20 }, { width: 720, height: 1280 });
   const screen = { width: 720, height: 1280 };
   await Promise.all([

@@ -394,8 +394,20 @@ export class AndroidSession {
       child.once('close', finish);
     });
   }
-  private adb(args: string[], signal?: AbortSignal, timeout?: number): Promise<Buffer> {
-    return run(this.runtime.adb, ['-P', String(this.serverPort), '-s', this.serial, ...args], { signal, timeout, env: this.env });
+  private async adb(args: string[], signal?: AbortSignal, timeout?: number): Promise<Buffer> {
+    const target = ['-P', String(this.serverPort), '-s', this.serial];
+    const invoke = () => run(this.runtime.adb, [...target, ...args], { signal, timeout, env: this.env });
+    try { return await invoke(); }
+    catch (error) {
+      aborted(signal);
+      // Only retry an explicit transport rejection, before Android received
+      // the operation. A guest command error or timeout may have side effects.
+      if (!this.booted || this.captureController.signal.aborted ||
+          !/^(?:adb: )?error: (?:device offline|device 'emulator-\d+' not found)\s*$/i.test(message(error))) { throw error; }
+      this.log('正在等待预览设备的 ADB 连接恢复');
+      await run(this.runtime.adb, [...target, 'wait-for-device'], { signal, timeout: 10000, env: this.env });
+      return invoke();
+    }
   }
   private freePort(port = 0): Promise<number> {
     return new Promise((resolve, reject) => {
@@ -404,7 +416,9 @@ export class AndroidSession {
     });
   }
   private async emulatorPort(): Promise<number> {
-    for (let port = 5554; port < 5586; port += 2) {
+    // The system ADB server automatically claims ports 5555..5585. Use the
+    // upper documented emulator range for our independently owned ADB server.
+    for (let port = 5586; port <= 5682; port += 2) {
       try { await this.freePort(port); await this.freePort(port + 1); return port; } catch { /* next pair */ }
     }
     throw new Error('没有可用的 Android 模拟器端口。');

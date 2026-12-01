@@ -31,7 +31,7 @@ jobs:
           bash test/device/build.sh "$RUNNER_TEMP/probe"
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright-core@1.55.0
       - name: Exercise the preview in Chromium
-        run: sg kvm -c 'NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"'
+        run: sg kvm -c 'export LD_PRELOAD="$GITHUB_WORKSPACE/native/linux-x64/libapk-preview-nodump.so"; NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"'
       - name: Compare the previous release on the same runner
         shell: bash
         run: |
@@ -40,4 +40,11 @@ jobs:
           git archive "$previous" | tar -x -C "$RUNNER_TEMP/baseline"
           ln -s "$GITHUB_WORKSPACE/node_modules" "$RUNNER_TEMP/baseline/node_modules"
           (cd "$RUNNER_TEMP/baseline" && npm run compile)
-          sg kvm -c 'PREVIEW_PROJECT="$RUNNER_TEMP/baseline" NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"'
+          sg kvm -c 'export LD_PRELOAD="$GITHUB_WORKSPACE/native/linux-x64/libapk-preview-nodump.so"; PREVIEW_PROJECT="$RUNNER_TEMP/baseline" NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"'
+
+      - name: Inspect runner resources after a device failure
+        if: failure()
+        run: |
+          df -h "$RUNNER_TEMP"
+          free -h
+          sudo journalctl -k --since '-12 minutes' | grep -Ei 'out of memory|killed process|oom-kill|kvm' | tail -30 || true
