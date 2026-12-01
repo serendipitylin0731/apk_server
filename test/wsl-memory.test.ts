@@ -13,8 +13,12 @@ test('WSL admission uses available physical RAM and reserves space for other pro
 test('WSL runtime stops on low headroom, sustained stalls or unreadable telemetry', () => {
   checkHeadroom(1.5 * gib, idle, false);
   assert.throws(() => checkHeadroom(1.5 * gib - 1, idle, false), /正在结束/);
+  const reclaim = 'full avg10=2.00 avg60=1.00';
+  assert.throws(() => checkHeadroom(8 * gib, reclaim, true), /内存持续阻塞/);
+  assert.throws(() => checkHeadroom(6 * gib - 1, reclaim, false), /内存持续阻塞/);
+  checkHeadroom(6 * gib, reclaim, false);
   for (const starting of [true, false]) {
-    assert.throws(() => checkHeadroom(8 * gib, 'full avg10=2.00 avg60=1.00', starting), /内存持续阻塞/);
+    assert.throws(() => checkHeadroom(8 * gib, 'full avg10=10.00 avg60=1.00', starting), /内存持续阻塞/);
     assert.throws(() => checkHeadroom(8 * gib, 'some avg10=0.00', starting), /无法读取/);
   }
 });

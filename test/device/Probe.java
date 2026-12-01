@@ -30,6 +30,9 @@ public final class Probe extends Activity implements TextWatcher {
         target.setOnLongClickListener(v -> { target.setBackgroundColor(0xffff0066); return true; });
         root.addView(target, new LinearLayout.LayoutParams(-1, 0, 1));
         EditText editor = new EditText(this);
+        // Cold boot can recreate the activity when Android finishes applying
+        // its configuration. Give the field a stable ID for focus/text restore.
+        editor.setId(0x7f010001);
         editor.setHint("Type here");
         editor.setSingleLine(true);
         editor.setShowSoftInputOnFocus(false);
