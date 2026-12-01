@@ -2,7 +2,8 @@
   const vscode = acquireVsCodeApi();
   const $ = id => document.getElementById(id);
   const send = (command, data = {}) => vscode.postMessage({ command, ...data });
-  let busy = false, ready = false, pointer, move, moveFrame, frameUrl;
+  let busy = false, ready = false, pointer, move, moveFrame;
+  let nextFrame = 0, paintedFrame = 0;
   const size = n => n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(2) + ' GiB' : (n / 1024 ** 2).toFixed(1) + ' MiB';
   const updateControls = () => {
     for (const id of ['load', 'reload', 'choose', 'url', 'phone', 'tablet']) $(id).disabled = busy;
@@ -14,9 +15,10 @@
   document.querySelectorAll('[data-key]').forEach(button => button.addEventListener('click', () => send('input', { action: { type: 'key', key: button.dataset.key } })));
   $('text-form').addEventListener('submit', event => { event.preventDefault(); if ($('text').value) send('input', { action: { type: 'text', text: $('text').value } }); });
   const screen = $('screen');
+  const context = screen.getContext('2d', { alpha: false });
   const point = event => {
     const rect = screen.getBoundingClientRect();
-    return { x: (event.clientX - rect.left) / rect.width * screen.naturalWidth, y: (event.clientY - rect.top) / rect.height * screen.naturalHeight };
+    return { x: (event.clientX - rect.left) / rect.width * screen.width, y: (event.clientY - rect.top) / rect.height * screen.height };
   };
   const touch = (phase, pos = {}) => send('input', { action: { type: 'pointer', phase, ...pos } });
   const flushMove = () => {
@@ -27,10 +29,9 @@
     if (pointer === undefined) return;
     pointer = undefined; move = undefined; cancelAnimationFrame(moveFrame); touch('cancel');
   };
-  screen.draggable = false;
   screen.addEventListener('contextmenu', event => event.preventDefault());
   screen.addEventListener('pointerdown', event => {
-    if (!ready || busy || pointer !== undefined || event.button !== 0 || !screen.naturalWidth) return;
+    if (!ready || busy || pointer !== undefined || event.button !== 0 || !screen.width) return;
     pointer = event.pointerId; screen.setPointerCapture(pointer); touch('down', point(event));
   });
   screen.addEventListener('pointermove', event => {
@@ -59,7 +60,7 @@
       $('status').textContent = ready ? (data.executionMode === 'software' ? '● 软件兼容模式 · 较慢' : '● 硬件加速运行中') : busy ? '● 正在准备' : '○ 等待加载'; $('status').classList.toggle('ready', ready);
       for (const mode of ['phone', 'tablet']) $(mode).setAttribute('aria-pressed', String(data.mode === mode));
       $('device').className = data.mode; $('controls').hidden = !ready;
-      if (!ready) { $('device').hidden = true; $('empty').hidden = false; }
+      if (!ready) { paintedFrame = ++nextFrame; $('device').hidden = true; $('empty').hidden = false; }
       $('app-info').textContent = data.app ? `${data.app.label} · ${data.app.version} · ${data.app.packageName}` : '';
       $('history').replaceChildren(); $('cache-count').textContent = `${data.history.length} / 5`;
       if (!data.history.length) { const p = document.createElement('p'); p.className = 'none'; p.textContent = '加载后的安装包会保留在这里，点击即可切换。'; $('history').append(p); }
@@ -74,12 +75,18 @@
       if (data.transfer?.total) { $('progress').value = Math.min(100, data.transfer.received / data.transfer.total * 100); $('transferred').textContent = `${size(data.transfer.received)} / ${size(data.transfer.total)}`; }
       else { $('progress').removeAttribute('value'); $('transferred').textContent = data.transfer ? `${size(data.transfer.received)} · 总大小未知` : ''; }
     } else if (data.type === 'frame' && ready) {
-      if (frameUrl) URL.revokeObjectURL(frameUrl);
-      frameUrl = URL.createObjectURL(new Blob([data.bytes], { type: 'image/png' }));
-      screen.onload = () => { if (ready) { $('empty').hidden = true; $('device').hidden = false; } };
-      screen.src = frameUrl;
+      const id = ++nextFrame;
+      void createImageBitmap(new Blob([data.bytes], { type: 'image/png' })).then(frame => {
+        try {
+          if (!ready || id <= paintedFrame) return;
+          if (screen.width !== frame.width) screen.width = frame.width;
+          if (screen.height !== frame.height) screen.height = frame.height;
+          context.drawImage(frame, 0, 0); paintedFrame = id;
+          $('empty').hidden = true; $('device').hidden = false;
+        } finally { frame.close(); }
+      }).catch(() => { /* Keep the last complete frame until the next capture. */ });
     }
   });
-  window.addEventListener('pagehide', () => { cancelTouch(); if (frameUrl) URL.revokeObjectURL(frameUrl); });
+  window.addEventListener('pagehide', cancelTouch);
   send('ready');
 })();

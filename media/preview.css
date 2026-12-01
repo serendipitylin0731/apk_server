@@ -2,7 +2,7 @@
 * { box-sizing: border-box; } [hidden] { display: none !important; }
 body { margin: 0; color: var(--vscode-foreground); background: var(--vscode-editor-background); font: 13px var(--vscode-font-family, sans-serif); }
 button,input { font: inherit; } button { cursor: pointer; padding: 9px 13px; color: var(--vscode-foreground); background: var(--vscode-button-secondaryBackground, #313746); border: 1px solid transparent; border-radius: 6px; }
-button:hover { filter: brightness(1.15); } button:disabled { opacity: .45; cursor: default; } button:focus-visible,input:focus-visible,img:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
+button:hover { filter: brightness(1.15); } button:disabled { opacity: .45; cursor: default; } button:focus-visible,input:focus-visible,#screen:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 header { display: flex; justify-content: space-between; align-items: center; padding: 22px 28px; border-bottom: 1px solid var(--border); }
 .brand { display: flex; gap: 12px; align-items: center; } .brand strong { font-size: 18px; letter-spacing: -.4px; } small { display: block; color: var(--muted); line-height: 1.6; } .brand small { margin-top: 3px; }
 .logo { display: grid; place-items: center; color: #fff; background: #437ee4; border-radius: 10px; width: 39px; height: 39px; font-size: 21px; font-weight: bold; }

@@ -52,6 +52,7 @@ class Preview implements vscode.Disposable {
   private frameRequested = false;
   private interactiveUntil = 0;
   private captureFailures = 0;
+  private previousFrame?: Buffer;
   private dimensions = { width: 720, height: 1280 };
   private disposed = false;
   constructor(private readonly context: vscode.ExtensionContext, private readonly output: vscode.OutputChannel, private readonly setup: RuntimeSetup) {}
@@ -104,7 +105,7 @@ class Preview implements vscode.Disposable {
           const session = this.session;
           await session?.input(data.action as Parameters<AndroidSession['input']>[0], this.dimensions);
           if (session && this.session === session) {
-            this.interactiveUntil = performance.now() + 350;
+            this.interactiveUntil = performance.now() + 650;
             this.requestFrame();
           }
         } break;
@@ -180,7 +181,7 @@ class Preview implements vscode.Disposable {
       history: this.history.map(entry => ({ id: entry.id, name: entry.source.name, bytes: entry.bytes, lastAccess: entry.lastAccess, current: entry.source.uri === this.source?.uri })) });
   }
   private pauseFrames(): void {
-    this.generation++; this.frameRequested = false; this.captureFailures = 0;
+    this.generation++; this.frameRequested = false; this.captureFailures = 0; this.previousFrame = undefined;
     clearTimeout(this.timer); this.timer = undefined;
   }
   private startFrames(): void { this.pauseFrames(); this.requestFrame(); }
@@ -195,9 +196,11 @@ class Preview implements vscode.Disposable {
     try {
       const png = await session.frame();
       if (this.generation !== generation || this.panel !== panel) { return; }
+      this.captureFailures = 0;
+      if (this.previousFrame?.equals(png)) { return; }
       this.dimensions = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
       const bytes = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
-      await panel.webview.postMessage({ type: 'frame', bytes }); this.captureFailures = 0;
+      if (await panel.webview.postMessage({ type: 'frame', bytes }) && this.generation === generation) { this.previousFrame = png; }
     } catch (error) {
       if (generation !== this.generation || this.disposed) { return; }
       this.output.appendLine(`画面刷新失败：${message(error)}`);

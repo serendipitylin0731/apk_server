@@ -72,9 +72,12 @@ async function main() {
     const color = async (expected, timeout=10000) => {
       await page.waitForFunction(value=>{
         const img=document.querySelector('#screen');
-        if (!img?.complete || !img.naturalWidth || img.closest('[hidden]')) return false;
+        if (!img || img.closest('[hidden]')) return false;
+        const w = img instanceof HTMLCanvasElement ? img.width : img.naturalWidth;
+        const h = img instanceof HTMLCanvasElement ? img.height : img.naturalHeight;
+        if (!w || !h) return false;
         const canvas=document.createElement('canvas'); canvas.width=canvas.height=1;
-        const ctx=canvas.getContext('2d');ctx.drawImage(img,Math.floor(img.naturalWidth/2),Math.floor(img.naturalHeight/4),1,1,0,0,1,1);
+        const ctx=canvas.getContext('2d');ctx.drawImage(img,Math.floor(w/2),Math.floor(h/4),1,1,0,0,1,1);
         const [r,g,b]=ctx.getImageData(0,0,1,1).data;
         return [r,g,b].every((v,i)=>Math.abs(v-value[i])<10);
       },expected,{timeout,polling:20});
@@ -100,10 +103,33 @@ async function main() {
     await color(blue, 120000);
     result.workspaceSwitchToFrameMs = Math.round(performance.now()-switchStart);
     if(!baseline){
-      await page.mouse.move(x,y);await page.mouse.down();
-      try { await color(pink,4000);result.longPressBeforeRelease=true; } finally {await page.mouse.up();}
-      await page.mouse.move(x,box.y+box.height*0.88);await page.mouse.down();
-      try {for (let i=1; i<=10; i++) {await page.mouse.move(x,box.y+box.height*(0.88-i*0.028));await new Promise(r=>setTimeout(r,30));}await color(orange,4000);result.scrolledBeforeRelease=true;} finally {await page.mouse.up();}
+      for (const mode of ['phone', 'tablet']) {
+        if (mode === 'tablet') {
+          await page.locator('#tablet').click();
+          await page.waitForFunction(() => {
+            const screen = document.querySelector('#screen');
+            return screen.width > screen.height && !document.querySelector('#tablet').disabled;
+          });
+        }
+        await target.scrollIntoViewIfNeeded();
+        const rect = await target.boundingBox();
+        const center = rect.x + rect.width / 2;
+        await page.mouse.move(center, rect.y + rect.height * 0.25);
+        await page.mouse.down();
+        const downAt = performance.now();
+        try { await color(pink, 4000); } finally { await page.mouse.up(); }
+        const longPressMs = Math.round(performance.now() - downAt);
+        await page.mouse.move(center, rect.y + rect.height * 0.88);
+        await page.mouse.down();
+        try {
+          for (let i = 1; i <= 10; i++) {
+            await page.mouse.move(center, rect.y + rect.height * (0.88 - i * 0.028));
+            await new Promise(resolve => setTimeout(resolve, 30));
+          }
+          await color(orange, 4000);
+        } finally { await page.mouse.up(); }
+        result[mode] = { longPressBeforeReleaseMs: longPressMs, scrolledBeforeRelease: true };
+      }
     }
     console.log('DEVICE_RESULT',JSON.stringify(result));
     if(process.env.GITHUB_STEP_SUMMARY) await fs.appendFile(process.env.GITHUB_STEP_SUMMARY,'\n```json\n'+JSON.stringify(result,null,2)+'\n```\n');
