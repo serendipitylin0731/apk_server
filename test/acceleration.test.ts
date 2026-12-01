@@ -10,9 +10,16 @@ import net from 'node:net';
 import { AndroidSession, AndroidOptions, isAccelerationFailure } from '../src/android';
 import * as softwareBoot from '../src/software-boot';
 import * as linuxGuard from '../src/linux-guard';
+import * as memory from '../src/wsl-memory';
 
-interface Scenario { probeCode?: number; hardwareFailure?: string; softwareFailure?: number; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean; snapshotFailure?: boolean; nativeColdFallback?: boolean; snapshotDisplayFailure?: boolean }
+interface Scenario { wsl?: boolean; lowMemory?: boolean; probeCode?: number; hardwareFailure?: string; softwareFailure?: number; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean; snapshotFailure?: boolean; nativeColdFallback?: boolean; snapshotDisplayFailure?: boolean }
 async function fixture(t: TestContext, scenario: Scenario, acceleration: AndroidOptions['acceleration'] = 'auto', quickBoot?: boolean) {
+  t.mock.method(memory, 'isWslHost', () => !!scenario.wsl);
+  t.mock.method(memory, 'checkWslAdmission', () => {
+    if (scenario.lowMemory) { throw new Error('WSL 预览内存保护：有效可用内存不足'); }
+  });
+  const limited = t.mock.method(memory, 'spawnLimitedEmulator', (file: string, args: string[], env: NodeJS.ProcessEnv) =>
+    childProcess.spawn(file, args, { env, stdio: ['pipe', 'pipe', 'pipe'] }));
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-acceleration-'));
   const avdHome = path.join(root, 'avd'); await fs.mkdir(path.join(avdHome, 'preview.avd'), { recursive: true });
   if (scenario.snapshotFailure || scenario.nativeColdFallback || scenario.snapshotDisplayFailure) { const snapshots = path.join(avdHome, 'preview.avd', 'snapshots', 'default_boot'); await fs.mkdir(snapshots, { recursive: true }); await fs.writeFile(path.join(snapshots, 'snapshot.pb'), 'fixture'); }
@@ -84,7 +91,7 @@ async function fixture(t: TestContext, scenario: Scenario, acceleration: Android
     finally { spawned.mock.restore(); ports.mock.restore(); bootProfile.mock.restore(); await fs.rm(root, { recursive: true, force: true }); }
   });
   const messages: string[] = [];
-  return { session, createSession, launches, calls, messages, signal: controller.signal,
+  return { session, createSession, limited, launches, calls, messages, signal: controller.signal,
     start: () => session.start('app.apk', 'phone', text => messages.push(text), controller.signal) };
 }
 test('auto uses software when a Windows probe reports unavailable despite exiting successfully', async t => {
@@ -177,4 +184,22 @@ test('a restored device with a broken display cold boots and bypasses the bad sn
     assert.ok(f.launches[2].args.includes('-no-snapshot'));
     assert.equal(reopened.canRecoverDisplay, false);
   } finally { await reopened.stop(); }
+});
+
+test('WSL low-memory refusal precedes all SDK processes and AVD work', async t => {
+  const f = await fixture(t, { wsl: true, lowMemory: true });
+  await assert.rejects(f.start(), /内存不足/);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.limited.mock.callCount(), 0);
+});
+test('WSL never retries a failed protected snapshot or acceleration launch outside its service', async t => {
+  for (const scenario of [{ snapshotFailure: true }, { hardwareFailure: 'KVM: failed to initialize' }]) {
+    await t.test(Object.keys(scenario)[0], async t => {
+      const f = await fixture(t, { wsl: true, ...scenario }, 'auto', true);
+      await assert.rejects(f.start(), /WSL/);
+      assert.equal(f.launches.length, 1);
+      assert.equal(f.limited.mock.callCount(), 1);
+      assert.equal(f.session.canRecoverDisplay, false);
+    });
+  }
 });

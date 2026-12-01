@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const { spawnLimitedEmulator } = require('../../dist/wsl-memory');
+const { checkWslAdmission, spawnLimitedEmulator } = require('../../dist/wsl-memory');
 const cgroup = () => path.join('/sys/fs/cgroup', /^0::(.+)$/m.exec(fs.readFileSync('/proc/self/cgroup', 'utf8'))[1]);
 const unit = 'apk-preview-emulator.service';
 const read = name => fs.readFileSync(name, 'utf8').trim();
@@ -71,8 +71,20 @@ async function main() {
     assert.notEqual(result.code, 0);
     assert.match(result.output, /oom.kill|out.of.memory|status=9\/KILL|SIGKILL|signal=KILL/i, result.output);
     await until(() => !fs.existsSync('/proc/' + second.descendant) && !fs.existsSync(second.group));
+    fs.unlinkSync(path.join(dir, 'allocate'));
+    fs.unlinkSync(ready);
+    const third = await launch();
+    // Restrict the synthetic caller, without exerting pressure on the VM.
+    const caller = cgroup();
+    assert.equal(path.basename(caller), 'apk-preview-memory-test-client.service');
+    execFileSync('sudo', ['tee', path.join(caller, 'memory.max')], { input: String(768 * 1024 ** 2), stdio: ['pipe', 'ignore', 'inherit'] });
+    const stopped = await third.done;
+    assert.notEqual(stopped.code, 0);
+    assert.match(stopped.output, /低于运行保护线/);
+    await until(() => !fs.existsSync('/proc/' + third.descendant) && !fs.existsSync(third.group));
+    assert.throws(checkWslAdmission, /启动需要至少 6 GiB/);
     process.kill(sentinel.pid, 0);
-    console.log('Verified kernel limits, singleton, owner disconnect and cgroup OOM. The external sentinel survived.');
+    console.log('Verified kernel limits, singleton, owner disconnect, cgroup OOM and admission/runtime checks under a constrained caller. The external sentinel survived.');
   } finally {
     sentinel.kill();
     fs.rmSync(dir, { recursive: true, force: true });

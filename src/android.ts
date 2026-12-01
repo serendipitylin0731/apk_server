@@ -12,7 +12,7 @@ import { prepareSoftwareBoot } from './software-boot';
 import { prepareLinuxGuard } from './linux-guard';
 import { aborted, message, Mode, Progress } from './types';
 
-import { checkWslAdmission, inWsl as isWsl, spawnLimitedEmulator } from './wsl-memory';
+import { checkWslAdmission, isWslHost, spawnLimitedEmulator } from './wsl-memory';
 
 export interface AppInfo { packageName: string; activity: string; version: string; label: string }
 export interface AndroidOptions { acceleration: 'auto' | 'software' | 'hardware'; bootTimeoutSeconds: number; quickBoot?: boolean }
@@ -62,7 +62,7 @@ export class AndroidSession {
   private activeAvd: string;
   private releaseLock?: () => Promise<void>;
   get executionMode(): ExecutionMode | undefined { return this.selectedMode; }
-  get canRecoverDisplay(): boolean { return this.restoredSnapshot && !isWsl; }
+  get canRecoverDisplay(): boolean { return this.restoredSnapshot && !isWslHost(); }
   // SDK 37's TCG snapshots fail RAM-state validation even after a full boot.
   // Only enable snapshots for the hardware path validated on Linux.
   private get quickBoot(): boolean { return process.platform === 'linux' && this.selectedMode === 'hardware' && this.options.quickBoot !== false && !this.skipSnapshots; }
@@ -81,7 +81,7 @@ export class AndroidSession {
     return this.install(apk, info, progress, signal, sha256);
   }
   async prepareDevice(mode: Mode, progress: Progress, signal: AbortSignal): Promise<void> {
-    if (isWsl && !this.booted) { checkWslAdmission(); }
+    if (isWslHost() && !this.booted) { checkWslAdmission(); }
     if (!this.runtimeReady) {
       aborted(signal);
       const temp = path.join(this.runtime.androidHome, 'temp'); await fs.mkdir(temp, { recursive: true });
@@ -115,7 +115,7 @@ export class AndroidSession {
     try { await this.launchWithRecovery(software, progress, signal); }
     catch (error) {
       aborted(signal);
-      if (isWsl || software || this.options.acceleration !== 'auto' || !isAccelerationFailure(this.diagnostics)) { throw error; }
+      if (isWslHost() || software || this.options.acceleration !== 'auto' || !isAccelerationFailure(this.diagnostics)) { throw error; }
       this.log(`硬件加速启动失败，正在切换软件兼容模式：${message(error)}`);
       progress('硬件加速暂不可用，自动切换软件兼容模式');
       // Keep the old lease until the process has stopped, then use a separate
@@ -154,7 +154,7 @@ export class AndroidSession {
     try { await this.launch(software, progress, signal, !restoring, restoring); }
     catch (error) {
       aborted(signal);
-      if (isWsl || !restoring || isAccelerationFailure(this.diagnostics)) { throw error; }
+      if (isWslHost() || !restoring || isAccelerationFailure(this.diagnostics)) { throw error; }
       this.log(`设备快照启动失败，改为冷启动：${message(error)}`);
       progress('设备快照暂不可用，正在重新启动 Android');
       await this.stopEmulator();
@@ -163,7 +163,7 @@ export class AndroidSession {
   }
   private async launch(software: boolean, progress: Progress, signal: AbortSignal, cold = false, restoring = false): Promise<void> {
     aborted(signal);
-    if (isWsl) { checkWslAdmission(); }
+    if (isWslHost()) { checkWslAdmission(); }
     this.stoppingDevice = false;
     this.diagnostics = '';
     this.selectedMode = software ? 'software' : 'hardware';
@@ -193,9 +193,9 @@ export class AndroidSession {
     progress(restoring ? '正在恢复 Android 设备快照' : software ? '正在启动 Android（软件兼容模式，首次启动较慢）' : '正在启动 Android（硬件加速）');
     await run(this.runtime.adb, ['-P', String(this.serverPort), 'start-server'], { env: this.env, signal });
     aborted(signal);
-    this.process = isWsl ? spawnLimitedEmulator(this.runtime.emulator, args, this.env)
+    this.process = isWslHost() ? spawnLimitedEmulator(this.runtime.emulator, args, this.env)
       : spawn(this.runtime.emulator, args, { env: this.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    if (isWsl) {
+    if (isWslHost()) {
       const owned = this.process;
       owned.once('close', () => {
         if (this.process === owned && this.booted && !this.stoppingDevice) {
@@ -216,9 +216,9 @@ export class AndroidSession {
     };
     while (true) {
       aborted(signal);
-      if (spawnError) { throw isWsl ? this.protectedExit(spawnError.message) : spawnError; }
+      if (spawnError) { throw isWslHost() ? this.protectedExit(spawnError.message) : spawnError; }
       if (this.process.exitCode !== null || this.process.signalCode !== null) {
-        if (isWsl) { throw this.protectedExit(); }
+        if (isWslHost()) { throw this.protectedExit(); }
         const code = this.process.exitCode;
         const exit = code === null ? this.process.signalCode : process.platform === 'win32' ? `0x${(code >>> 0).toString(16).toUpperCase()}` : String(code);
         const detail = software ? '当前主机的 Android 软件兼容模式未能启动。可重试 auto 使用已有的系统加速；软件模式是上游实验能力，部分主机不支持。' : '';
@@ -364,7 +364,7 @@ export class AndroidSession {
     }
     // On WSL the screenrecord virtual display can freeze screencap after a
     // Quick Boot restore, even when the initial screenshot was successful.
-    if (!this.canStream || this.skipSnapshots || (this.restoredSnapshot && isWsl) ||
+    if (!this.canStream || this.skipSnapshots || (this.restoredSnapshot && isWslHost()) ||
         process.platform !== 'linux' || this.selectedMode !== 'hardware' || this.captureController.signal.aborted) { return; }
     const scale = Math.min(1, 720 / Math.max(width, height));
     const w = Math.max(2, 2 * Math.round(width * scale / 2)), h = Math.max(2, 2 * Math.round(height * scale / 2));
@@ -569,7 +569,7 @@ export class AndroidSession {
   }
   private async killEmulator(child: ChildProcess): Promise<void> {
     if (child.exitCode !== null || child.signalCode !== null) { return; }
-    if (isWsl) { child.stdin?.end(); return; }
+    if (isWslHost()) { child.stdin?.end(); return; }
     if (process.platform === 'win32' && child.pid) {
       const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
       await run(taskkill, ['/PID', String(child.pid), '/T', '/F'], { timeout: 5000 }).catch(error => this.log(message(error)));

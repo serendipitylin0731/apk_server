@@ -29,7 +29,9 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          node test/device/memory-guard.cjs
+          systemd-run --user --pipe --wait --collect --unit=apk-preview-memory-test-client.service \
+            -p MemoryMax=8G -E XDG_RUNTIME_DIR -E LD_PRELOAD -E RUNNER_ENVIRONMENT \
+            "$(command -v node)" "$GITHUB_WORKSPACE/test/device/memory-guard.cjs"
       - name: Prepare the Android 15 device and gesture probe
         shell: bash
         run: |

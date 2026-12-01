@@ -10,7 +10,9 @@ const reserve = 2 * gib;
 const unit = 'apk-preview-emulator.service';
 const root = '/sys/fs/cgroup';
 const read = (file: string) => readFileSync(file, 'utf8').trim();
-export const inWsl = process.platform === 'linux' && Boolean(/microsoft|\bwsl\b/i.test(release()) || process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP);
+export function isWslHost(): boolean {
+  return process.platform === 'linux' && Boolean(/microsoft|\bwsl\b/i.test(release()) || process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP);
+}
 
 function refused(detail: string): Error { return new Error(`WSL 预览内存保护：${detail}`); }
 
