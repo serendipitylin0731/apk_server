@@ -11,11 +11,11 @@ import { AndroidSession, AndroidOptions, isAccelerationFailure } from '../src/an
 import * as softwareBoot from '../src/software-boot';
 import * as linuxGuard from '../src/linux-guard';
 
-interface Scenario { probeCode?: number; hardwareFailure?: string; softwareFailure?: number; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean; snapshotFailure?: boolean; nativeColdFallback?: boolean }
+interface Scenario { probeCode?: number; hardwareFailure?: string; softwareFailure?: number; abortProbe?: boolean; abortCleanup?: boolean; consoleKillFails?: boolean; snapshotFailure?: boolean; nativeColdFallback?: boolean; snapshotDisplayFailure?: boolean }
 async function fixture(t: TestContext, scenario: Scenario, acceleration: AndroidOptions['acceleration'] = 'auto', quickBoot?: boolean) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-acceleration-'));
   const avdHome = path.join(root, 'avd'); await fs.mkdir(path.join(avdHome, 'preview.avd'), { recursive: true });
-  if (scenario.snapshotFailure || scenario.nativeColdFallback) { const snapshots = path.join(avdHome, 'preview.avd', 'snapshots', 'default_boot'); await fs.mkdir(snapshots, { recursive: true }); await fs.writeFile(path.join(snapshots, 'snapshot.pb'), 'fixture'); }
+  if (scenario.snapshotFailure || scenario.nativeColdFallback || scenario.snapshotDisplayFailure) { const snapshots = path.join(avdHome, 'preview.avd', 'snapshots', 'default_boot'); await fs.mkdir(snapshots, { recursive: true }); await fs.writeFile(path.join(snapshots, 'snapshot.pb'), 'fixture'); }
   const controller = new AbortController();
   const bootProfile = mock.method(softwareBoot, 'prepareSoftwareBoot', async () => undefined);
   const guard = mock.method(linuxGuard, 'prepareLinuxGuard', async (_file: string, env: NodeJS.ProcessEnv) => env);
@@ -52,6 +52,12 @@ async function fixture(t: TestContext, scenario: Scenario, acceleration: Android
           child.stdout.write('1\n');
         } else if (args.includes('install')) { child.stdout.write('Success\n'); }
         else if (args.includes('am')) { child.stdout.write('Status: ok\n'); }
+        else if (args.includes('screencap')) {
+          if (scenario.snapshotDisplayFailure && !launches.at(-1)?.args.includes('-no-snapshot')) {
+            child.stderr.write('display capture interrupted after snapshot'); child.finish(1); return;
+          }
+          child.stdout.write(Buffer.from('89504e470d0a1a0a', 'hex'));
+        }
         else if (args.includes('emu')) {
           if (scenario.consoleKillFails) { child.stderr.write('device offline'); child.finish(1); return; }
           emulator?.finish();
@@ -69,14 +75,17 @@ async function fixture(t: TestContext, scenario: Scenario, acceleration: Android
     server.listen = (value, _host, callback) => { port = value || nextPort++; callback(); };
     server.address = () => ({ port }); server.close = callback => callback(); return server;
   }) as unknown as typeof net.createServer);
-  const session = new AndroidSession({ sdk: root, adb: 'fixture-adb.exe', emulator: 'fixture-emulator.exe', aapt2: 'fixture-aapt2.exe', image: root,
-    avd: 'preview', avdHome, androidHome: root, api: 35, abi: 'x86_64' }, { acceleration, bootTimeoutSeconds: 60, quickBoot }, () => undefined);
+  const runtime = { sdk: root, adb: 'fixture-adb.exe', emulator: 'fixture-emulator.exe', aapt2: 'fixture-aapt2.exe', image: root,
+    avd: 'preview', avdHome, androidHome: root, api: 35, abi: 'x86_64' };
+  const createSession = () => new AndroidSession(runtime, { acceleration, bootTimeoutSeconds: 60, quickBoot }, () => undefined);
+  const session = createSession();
   t.after(async () => {
     try { await session.stop(); }
     finally { spawned.mock.restore(); ports.mock.restore(); bootProfile.mock.restore(); await fs.rm(root, { recursive: true, force: true }); }
   });
   const messages: string[] = [];
-  return { session, launches, calls, messages, start: () => session.start('app.apk', 'phone', text => messages.push(text), controller.signal) };
+  return { session, createSession, launches, calls, messages, signal: controller.signal,
+    start: () => session.start('app.apk', 'phone', text => messages.push(text), controller.signal) };
 }
 test('auto uses software when a Windows probe reports unavailable despite exiting successfully', async t => {
   const f = await fixture(t, { probeCode: 12 }); await f.start();
@@ -148,4 +157,24 @@ test('Linux lets the emulator finish its own cold fallback without an unnecessar
   const f = await fixture(t, { nativeColdFallback: true }); await f.start();
   assert.equal(f.launches.length, 1); assert.equal(f.session.executionMode, 'hardware');
   assert.ok(f.messages.some(text => text.includes('快照已失效')));
+});
+
+test('a restored device with a broken display cold boots and bypasses the bad snapshot on reopen', { skip: process.platform !== 'linux' }, async t => {
+  const f = await fixture(t, { snapshotDisplayFailure: true });
+  await f.start();
+  assert.equal(f.session.canRecoverDisplay, true);
+  await assert.rejects(f.session.frame(), /display capture interrupted/);
+  await f.session.recoverDisplay(text => f.messages.push(text), f.signal);
+  await f.start();
+  assert.equal(f.session.canRecoverDisplay, false);
+  assert.ok(await f.session.frame());
+  assert.ok(f.launches[1].args.includes('-no-snapshot'));
+  assert.ok(!f.launches[1].args.includes('-wipe-data'));
+  await f.session.stop();
+  const reopened = f.createSession();
+  try {
+    await reopened.prepareDevice('phone', () => undefined, f.signal);
+    assert.ok(f.launches[2].args.includes('-no-snapshot'));
+    assert.equal(reopened.canRecoverDisplay, false);
+  } finally { await reopened.stop(); }
 });

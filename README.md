@@ -24,7 +24,7 @@ APK 被其他编辑器打开时，选择 **重新打开编辑器的方式… →
 | --- | --- | --- |
 | `apkPreview.runtimeDirectory` | 留空 | 缺少组件时选择目录并跨项目记住；也可预先填写下载目录的绝对路径 |
 | `apkPreview.acceleration` | `auto` | 自动检测加速；`hardware` 强制硬件加速，`software` 使用实验性纯软件模式 |
-| `apkPreview.quickBoot` | `true` | Linux 硬件模式保存 / 恢复快照；Windows 和纯软件模式使用冷启动 |
+| `apkPreview.quickBoot` | `true` | Linux 硬件模式保存和恢复快照。持续截图失败时自动改用冷启动 |
 | `apkPreview.androidApi` | `35` | Android 系统 API，支持 `30 / 33 / 34 / 35 / 36`；首次选用其他 API 需准备对应环境 |
 | `apkPreview.bootTimeoutSeconds` | `900` | 等待 Android 开机的最长时间，单位：秒 |
 | `apkPreview.frameIntervalMs` | `500` | 空闲时两次截图之间的等待时间（毫秒），触控后会立即刷新 |
@@ -39,7 +39,7 @@ APK 被其他编辑器打开时，选择 **重新打开编辑器的方式… →
 
 ## 运行方式与文件存放
 
-插件在本机启动独立的 **Android 模拟器**，将 APK 安装到虚拟设备，通过 **ADB** 发送触控并显示 Android 画面。Linux 硬件加速模式在显示预览和触控时短暂开启低分辨率画面流，停止操作后恢复完整分辨率截图。其他模式在输入后立即刷新截图。Remote / SSH / WSL 模式下，运行环境位于扩展宿主所在机器。
+插件在本机启动独立的 **Android 模拟器**，将 APK 安装到虚拟设备，通过 **ADB** 发送触控并显示 Android 画面。Linux 硬件加速模式可在操作时短暂使用低分辨率画面流。WSL 恢复快照后使用截图刷新。Remote / SSH / WSL 模式下，运行环境位于扩展宿主所在机器。
 
 | 内容 | 存放位置与规则 |
 | --- | --- |

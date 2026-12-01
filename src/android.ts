@@ -1,5 +1,6 @@
 import { ChildProcess, spawn } from 'node:child_process';
 import * as net from 'node:net';
+import { release } from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { acquireLock, delay } from './io';
@@ -9,6 +10,8 @@ import { createAvd, RuntimePaths } from './provision';
 import { prepareSoftwareBoot } from './software-boot';
 import { prepareLinuxGuard } from './linux-guard';
 import { aborted, message, Mode, Progress } from './types';
+
+const isWsl = process.platform === 'linux' && /microsoft/i.test(release());
 
 export interface AppInfo { packageName: string; activity: string; version: string; label: string }
 export interface AndroidOptions { acceleration: 'auto' | 'software' | 'hardware'; bootTimeoutSeconds: number; quickBoot?: boolean }
@@ -42,15 +45,19 @@ export class AndroidSession {
   private pendingMove?: { action: InputAction; done: Promise<void> };
   private touchDown = false;
   private booted = false;
+  private restoredSnapshot = false;
+  private skipSnapshots = false;
   private runtimeReady = false;
   private screenMode?: Mode;
   private selectedMode?: ExecutionMode;
   private activeAvd: string;
   private releaseLock?: () => Promise<void>;
   get executionMode(): ExecutionMode | undefined { return this.selectedMode; }
+  get canRecoverDisplay(): boolean { return this.restoredSnapshot; }
   // SDK 37's TCG snapshots fail RAM-state validation even after a full boot.
   // Only enable snapshots for the hardware path validated on Linux.
-  private get quickBoot(): boolean { return process.platform === 'linux' && this.selectedMode === 'hardware' && this.options.quickBoot !== false; }
+  private get quickBoot(): boolean { return process.platform === 'linux' && this.selectedMode === 'hardware' && this.options.quickBoot !== false && !this.skipSnapshots; }
+  private get displayRecoveryFile(): string { return path.join(this.runtime.avdHome, `${this.activeAvd}.avd`, 'apk-preview-display-recovery'); }
   constructor(private readonly runtime: RuntimePaths, private readonly options: AndroidOptions, private readonly log: (line: string) => void) {
     this.activeAvd = runtime.avd;
     this.env = { ...process.env, ANDROID_HOME: runtime.sdk, ANDROID_SDK_ROOT: runtime.sdk, ANDROID_AVD_HOME: runtime.avdHome,
@@ -113,6 +120,22 @@ export class AndroidSession {
     this.selectedMode = software ? 'software' : 'hardware';
     this.releaseLock = await acquireLock(path.join(this.runtime.avdHome, `${this.activeAvd}.session.lock`), signal);
     await createAvd({ ...this.runtime, avd: this.activeAvd });
+    this.skipSnapshots = await fs.stat(this.displayRecoveryFile).then(stat => stat.isFile(), () => false);
+  }
+  async recoverDisplay(progress: Progress, signal: AbortSignal): Promise<void> {
+    aborted(signal);
+    // This device's QEMU snapshot resumed, but its Android display stopped
+    // answering. Keep the app data and bypass that snapshot on future loads.
+    await fs.writeFile(this.displayRecoveryFile, 'Cold boot required after a display capture failure.\n');
+    progress('设备快照恢复后画面卡住，正在冷启动 Android');
+    this.stopDisplayStream();
+    this.captureController.abort(signal.reason);
+    await this.control;
+    await this.stopEmulator();
+    this.skipSnapshots = true;
+    this.captureController = new AbortController();
+    await this.launch(false, progress, signal, true);
+    this.log('已绕过失效设备快照并完成冷启动。');
   }
   private async launchWithRecovery(software: boolean, progress: Progress, signal: AbortSignal): Promise<void> {
     const snapshot = path.join(this.runtime.avdHome, `${this.activeAvd}.avd`, 'snapshots', 'default_boot', 'snapshot.pb');
@@ -199,6 +222,8 @@ export class AndroidSession {
     }
     await this.adb(['shell', 'wm', 'dismiss-keyguard'], signal);
     this.booted = true;
+    this.restoredSnapshot = restoring;
+    if (restoring && isWsl) { this.log('WSL 快照已恢复，使用普通截图刷新画面。'); }
   }
   private async installed(info: AppInfo, sha256: string | undefined, signal: AbortSignal): Promise<boolean> {
     if (!sha256 || !/^[a-f0-9]{64}$/.test(sha256)) { return false; }
@@ -281,7 +306,10 @@ export class AndroidSession {
     this.screenMode = mode;
   }
   startDisplayStream(width: number, height: number, notify: () => void): void {
-    if (!this.canStream || process.platform !== 'linux' || this.selectedMode !== 'hardware' || this.captureController.signal.aborted) { return; }
+    // On WSL the screenrecord virtual display can freeze screencap after a
+    // Quick Boot restore, even when the initial screenshot was successful.
+    if (!this.canStream || this.skipSnapshots || (this.restoredSnapshot && isWsl) ||
+        process.platform !== 'linux' || this.selectedMode !== 'hardware' || this.captureController.signal.aborted) { return; }
     if (this.stream) { this.stream.touch(); return; }
     const scale = Math.min(1, 720 / Math.max(width, height));
     const w = Math.max(2, 2 * Math.round(width * scale / 2)), h = Math.max(2, 2 * Math.round(height * scale / 2));
@@ -298,8 +326,9 @@ export class AndroidSession {
   }
   get displayStream(): DisplayStream | undefined { return this.stream; }
   stopDisplayStream(): void { this.stream?.stop(true); }
-  async frame(): Promise<Buffer> {
-    const png = await this.adb(['exec-out', 'screencap', '-p'], this.captureController.signal, this.selectedMode === 'software' ? 60_000 : 15_000);
+  async frame(signal?: AbortSignal): Promise<Buffer> {
+    const captureSignal = signal ? AbortSignal.any([signal, this.captureController.signal]) : this.captureController.signal;
+    const png = await this.adb(['exec-out', 'screencap', '-p'], captureSignal, this.selectedMode === 'software' ? 60_000 : 15_000);
     if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) { throw new Error('Android 返回了无效的截图。'); }
     return png;
   }
@@ -384,6 +413,8 @@ export class AndroidSession {
     if (this.serverPort) { await run(this.runtime.adb, ['-P', String(this.serverPort), 'kill-server'], { env: this.env, timeout: 5000 }).catch(error => this.log(String(error))); }
     this.process = undefined;
     this.booted = false;
+    this.restoredSnapshot = false;
+    this.touchDown = false;
     this.screenMode = undefined;
     this.serverPort = 0;
     this.serial = '';
