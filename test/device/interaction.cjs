@@ -1,5 +1,6 @@
 // Exercise the packaged editor logic and Webview against an isolated real Android
 // device. Only the VS Code host API and its message transport are substituted.
+const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const http = require('node:http');
 const path = require('node:path');
@@ -241,6 +242,7 @@ async function main() {
         }
         result[mode] = { longPressBeforeReleaseMs: longPressMs, scrolledBeforeRelease: true };
       }
+      assert.ok(result.interactionFrames > 0, 'the Android 15 device delivered streamed interaction frames');
     }
     await extension.deactivate();
     await page.goto('about:blank');
