@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { acquireLock, delay } from './io';
 import { run } from './process';
+import { fastScreenshot } from './screenshot';
 import { createAvd, RuntimePaths } from './provision';
 import { prepareSoftwareBoot } from './software-boot';
 import { prepareLinuxGuard } from './linux-guard';
@@ -33,6 +34,7 @@ export class AndroidSession {
   private serverPort = 0;
   private env: NodeJS.ProcessEnv;
   private diagnostics = '';
+  private rawCapture = true;
   private captureController = new AbortController();
   private control = Promise.resolve();
   private stopPromise?: Promise<void>;
@@ -264,6 +266,15 @@ export class AndroidSession {
     this.screenMode = mode;
   }
   async frame(): Promise<Buffer> {
+    if (this.rawCapture && this.selectedMode === 'hardware' && process.platform === 'linux') {
+      const signal = this.captureController.signal;
+      try {
+        const raw = await this.adb(['exec-out', 'screencap'], signal, 15000);
+        const frame = await fastScreenshot(raw);
+        if (frame) { return frame; }
+      } catch { aborted(signal); }
+      this.rawCapture = false;
+    }
     const png = await this.adb(['exec-out', 'screencap', '-p'], this.captureController.signal, this.selectedMode === 'software' ? 60_000 : 15_000);
     if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) { throw new Error('Android 返回了无效的截图。'); }
     return png;
