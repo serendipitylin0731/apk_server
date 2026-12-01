@@ -243,6 +243,13 @@ async function main() {
         result[mode] = { longPressBeforeReleaseMs: longPressMs, scrolledBeforeRelease: true };
       }
       assert.ok(result.interactionFrames > 0, 'the Android 15 device delivered streamed interaction frames');
+      // Save the same portrait profile for both versions before comparing restart.
+      await page.locator('#phone').click();
+      await page.waitForFunction(() => {
+        const screen = document.querySelector('#screen');
+        return screen.width < screen.height && !document.querySelector('#phone').disabled;
+      });
+      await color([orange, blue, green, pink]);
     }
     await extension.deactivate();
     await page.goto('about:blank');

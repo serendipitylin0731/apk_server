@@ -162,8 +162,15 @@ class Preview implements vscode.Disposable {
           // Both operations start only after an explicit load. The APK can be
           // downloaded or verified while Android boots. Join both on failure
           // before releasing the device or moving on to the next request.
-          const cacheTask = this.cache!.get(this.source!, progress, controller.signal, force);
-          const bootTask = this.session.prepareDevice(this.mode, progress, controller.signal);
+          let caching = true, bootStage = '';
+          const cacheTask = this.cache!.get(this.source!, progress, controller.signal, force).finally(() => {
+            caching = false;
+            if (bootStage && !controller.signal.aborted) { progress(bootStage); }
+          });
+          const bootTask = this.session.prepareDevice(this.mode, text => {
+            bootStage = text;
+            if (!caching) { progress(text); }
+          }, controller.signal);
           const [entry] = await Promise.all([cacheTask, bootTask]).catch(async error => {
             controller.abort(cancelled());
             await Promise.allSettled([cacheTask, bootTask]); throw error;
@@ -192,7 +199,7 @@ class Preview implements vscode.Disposable {
   }
   private startFrames(): void { this.pauseFrames(); this.requestFrame(); }
   private requestFrame(): void {
-    if (!this.ready || this.busy || !this.panel?.visible || !this.session) { return; }
+    if (this.disposed || !this.ready || this.busy || !this.panel?.visible || !this.session) { return; }
     clearTimeout(this.timer);
     if (this.capturing) { this.frameRequested = true; return; }
     this.capturing = true; this.frameRequested = false;

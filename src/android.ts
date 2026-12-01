@@ -262,7 +262,21 @@ export class AndroidSession {
     this.screenMode = undefined;
     const profile = profiles[mode];
     const rotationCommand = this.runtime.api <= 30 ? 'set-user-rotation' : 'user-rotation';
-    await this.adb(['shell', 'wm', 'size', profile.size, '&&', 'wm', 'density', profile.density, '&&', 'wm', rotationCommand, 'lock', profile.rotation], signal);
+    const changes: string[][] = [];
+    let state = '';
+    if (!changingMode && this.quickBoot) {
+      // Applying identical wm overrides can restart an activity restored from
+      // a snapshot. The final size/density lines reflect any existing override.
+      try { state = (await this.adb(['shell', 'wm', 'size', '&&', 'wm', 'density', '&&', 'wm', rotationCommand], signal)).toString(); }
+      catch { aborted(signal); }
+    }
+    const size = [...state.matchAll(/^(?:Physical|Override) size:\s*(\d+x\d+)\s*$/gm)].at(-1)?.[1];
+    const density = [...state.matchAll(/^(?:Physical|Override) density:\s*(\d+)\s*$/gm)].at(-1)?.[1];
+    const rotation = /^lock\s+([0-3])\s*$/m.exec(state)?.[1];
+    if (size !== profile.size) { changes.push(['wm', 'size', profile.size]); }
+    if (density !== profile.density) { changes.push(['wm', 'density', profile.density]); }
+    if (rotation !== profile.rotation) { changes.push(['wm', rotationCommand, 'lock', profile.rotation]); }
+    if (changes.length) { await this.adb(['shell', ...changes.flatMap((cmd, i) => i ? ['&&', ...cmd] : cmd)], signal); }
     if (changingMode) { await delay(400, signal); }
     this.screenMode = mode;
   }
