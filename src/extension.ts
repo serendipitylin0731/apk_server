@@ -67,7 +67,7 @@ class Preview implements vscode.Disposable {
     panel.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] };
     panel.webview.html = webviewHtml(panel.webview, this.context.extensionUri);
     panel.onDidDispose(() => { if (this.panel === panel) { this.panel = undefined; this.dispose(); } });
-    panel.onDidChangeViewState(() => { if (panel.visible && this.ready) { this.startFrames(); } else if (this.panel === panel && !panel.visible) { this.pauseFrames(); void this.session?.cancelTouch().catch(e => this.output.appendLine(message(e))); } });
+    panel.onDidChangeViewState(() => { if (panel.visible && this.ready) { this.startFrames(); } else if (this.panel === panel && !panel.visible) { this.pauseFrames(); void this.session?.leaveInput().catch(e => this.output.appendLine(message(e))); } });
     panel.webview.onDidReceiveMessage((data: unknown) => {
       if (this.panel !== panel || !data || typeof data !== 'object' || !('command' in data)) { return; }
       void this.handle(data as Record<string, unknown>).catch(error => {
@@ -139,7 +139,7 @@ class Preview implements vscode.Disposable {
   private async select(source: Source, load: boolean): Promise<void> {
     this.pauseFrames(); this.ready = false; this.app = undefined; this.error = undefined;
     const root = workspaceRoot(source);
-    await this.session?.cancelTouch();
+    await this.session?.leaveInput();
     this.source = source; this.root = root; this.cache = new ApkCache(root); this.history = await this.cache.list();
     await this.state();
     if (load) { await this.load(); }
@@ -243,10 +243,15 @@ class Preview implements vscode.Disposable {
   private async capture(session: AndroidSession, panel: vscode.WebviewPanel, generation: number): Promise<void> {
     try {
       const stream = session.displayStream;
-      const rgb = stream?.take();
-      if (stream && !rgb) { return; }
-      const first = this.firstFrame; this.firstFrame = undefined;
-      const png = stream && rgb ? stream.format === 'png' ? rgb : await encodeRgb(rgb, stream.width, stream.height) : first ?? await session.frame(this.frameAbort.signal);
+      let png: Buffer;
+      if (stream) {
+        const frame = stream.take();
+        if (!frame) { return; }
+        png = stream.format === 'png' ? frame : await encodeRgb(frame, stream.width, stream.height);
+      } else {
+        png = this.firstFrame ?? await session.frame(this.frameAbort.signal);
+        this.firstFrame = undefined;
+      }
       if (stream !== session.displayStream) { return; }
       if (this.generation !== generation || this.panel !== panel) { return; }
       this.captureFailures = 0;

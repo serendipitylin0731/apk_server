@@ -9,10 +9,12 @@ async function verify(file) {
   try {
     await require('../dist/zip').extractZip(file, directory);
     const base = path.join(directory, 'extension');
-    for (const filename of ['dist/extension.js', 'dist/software-boot.js', 'dist/linux-guard.js', 'native/linux-x64/libapk-preview-nodump.so', 'native/linux-x64/no-crash-dump.c', 'media/preview.js', 'media/preview.css', 'package.json', 'readme.md', 'changelog.md', 'docs/linux-startup.md']) {
+    for (const filename of ['dist/extension.js', 'dist/software-boot.js', 'dist/linux-guard.js', 'native/linux-x64/libapk-preview-nodump.so', 'native/linux-x64/no-crash-dump.c', 'media/preview.js', 'media/preview.css', 'native/android/emulator-display.proto', 'package.json', 'readme.md', 'changelog.md', 'docs/linux-startup.md']) {
       const stat = await fs.stat(path.join(base, filename));
       if (!stat.size) throw new Error(`安装包包含空文件：${filename}`);
     }
+    const apks = (await fs.readdir(base, { recursive: true })).filter(name => name.toLowerCase().endsWith('.apk'));
+    if (apks.length !== 1 || path.normalize(apks[0]) !== path.join('native', 'android', 'keyboard.apk')) throw new Error('VSIX 只能包含插件自带的键盘 APK。');
     const packaged = JSON.parse(await fs.readFile(path.join(base, 'package.json'), 'utf8'));
     if (packaged.version !== require('../package.json').version) throw new Error('安装包版本与源代码版本不一致。');
     if (packaged.icon !== 'media/icon.png') throw new Error('扩展清单缺少插件图标。');
@@ -21,7 +23,7 @@ async function verify(file) {
     if (icon.readUInt32BE(16) < 128 || icon.readUInt32BE(16) !== icon.readUInt32BE(20)) throw new Error('插件图标必须为至少 128 像素的正方形。');
     const entry = path.join(base, 'dist', 'extension.js');
     const standalone = createRequire(entry);
-    for (const name of ['yauzl', '@xmldom/xmldom']) {
+    for (const name of ['yauzl', '@xmldom/xmldom', '@grpc/grpc-js', '@grpc/proto-loader']) {
       const resolved = standalone.resolve(name);
       if (!resolved.startsWith(directory + path.sep)) throw new Error(`安装包缺少独立的运行依赖：${name}`);
       standalone(name);

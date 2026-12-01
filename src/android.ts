@@ -302,7 +302,7 @@ export class AndroidSession {
   }
   async setMode(mode: Mode, signal?: AbortSignal): Promise<void> {
     if (this.screenMode === mode) { return; }
-    await this.cancelTouch();
+    await this.leaveInput();
     const changingMode = this.screenMode !== undefined;
     this.screenMode = undefined;
     const profile = profiles[mode];
@@ -369,6 +369,10 @@ export class AndroidSession {
   warmKeyboard(): void {
     this.keyboard ??= new GuestKeyboard(this.adb.bind(this), this.installed.bind(this));
     void this.keyboard.warm(this.captureController.signal).catch(() => { /* Retry on actual input. */ });
+  }
+  async leaveInput(): Promise<void> {
+    await this.cancelTouch();
+    if (this.keyboard) { await this.input({ type: 'releaseKeyboard' }, { width: 1, height: 1 }); }
   }
   cancelTouch(): Promise<void> {
     return this.input({ type: 'pointer', phase: 'cancel' }, { width: 1, height: 1 });
