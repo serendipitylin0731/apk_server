@@ -51,6 +51,7 @@ public final class Probe extends Activity implements TextWatcher {
         });
         root.addView(editor, new LinearLayout.LayoutParams(-1, -2));
         ScrollView scroll = new ScrollView(this);
+        scroll.setContentDescription("scrollY=0");
         LinearLayout rows = new LinearLayout(this);
         rows.setOrientation(LinearLayout.VERTICAL);
         for (int i = 0; i < 48; i++) {
@@ -60,6 +61,7 @@ public final class Probe extends Activity implements TextWatcher {
         }
         scroll.addView(rows);
         scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> {
+            scroll.setContentDescription("scrollY=" + y);
             if (editor.length() == 0) {
                 if (y > 50) target.setBackgroundColor(0xffffaa00);
             } else if (y != oldY) {

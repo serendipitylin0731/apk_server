@@ -44,8 +44,10 @@ async function inspectAndroidEditor(session) {
   const editor = app.find(node => node.getAttribute('class') === 'android.widget.EditText');
   if (!editor) return { missing: true, packages: [...new Set(Array.from(nodes, node => node.getAttribute('package')))] };
   const scroll = app.find(node => node.getAttribute('class') === 'android.widget.ScrollView');
+  const scrollState = /^scrollY=(\d+)$/.exec(scroll?.getAttribute('content-desc'));
   return { text: editor.getAttribute('text'), focused: editor.getAttribute('focused'),
-    bounds: editor.getAttribute('bounds'), scrollBounds: scroll?.getAttribute('bounds').match(/-?\d+/g)?.map(Number) };
+    bounds: editor.getAttribute('bounds'), scrollBounds: scroll?.getAttribute('bounds').match(/-?\d+/g)?.map(Number),
+    scrollY: scrollState ? Number(scrollState[1]) : undefined };
 }
 
 async function exerciseDesktopInput(page, color, origin, session) {
@@ -99,17 +101,27 @@ async function exerciseDesktopInput(page, color, origin, session) {
   await page.mouse.move(rect.x + rect.width * (left + right) / (2 * size.width),
     rect.y + rect.height * (top + bottom) / (2 * size.height));
   const offsets = [];
+  let previous = editor.scrollY;
+  assert.ok(Number.isInteger(previous), 'initial Android scroll offset');
   for (const direction of [1, 1, -1, -1]) {
+    const initial = await page.evaluate(() => window.deliveredWheelY);
     for (let i = 0; i < 4; i++) await page.mouse.wheel(0, direction * 80);
-    const position = await page.waitForFunction(({ previous, direction }) => {
+    // Chromium and the Webview can coalesce events. Wait for the entire burst to enter
+    // the host queue, then inspect the settled native offset and the corresponding frame.
+    const distance = 4 * 80 * size.height / rect.height;
+    await page.waitForFunction(({ initial, direction, distance }) =>
+      direction * (window.deliveredWheelY - initial) >= distance - 1, { initial, direction, distance });
+    await session.control;
+    const { scrollY } = await inspectAndroidEditor(session);
+    assert.ok(direction * (scrollY - previous) > 16, `wheel direction ${direction} moved ${previous} to ${scrollY}`);
+    await page.waitForFunction(expected => {
       const pixel = window.probePixel();
       if (!pixel || Math.abs(pixel[0] - 0x35) > 2) return false;
       const offset = (Math.round(pixel[1] / 8) << 8) + pixel[2];
-      if (previous === undefined || direction * (offset - previous) > 16) return { offset };
-      return false;
-    }, { previous: offsets.at(-1), direction }, { timeout: 10000, polling: 20 });
-    offsets.push((await position.jsonValue()).offset);
-    await position.dispose();
+      return Math.abs(offset - expected) <= 2;
+    }, scrollY, { timeout: 10000, polling: 20 });
+    offsets.push(scrollY);
+    previous = scrollY;
   }
   return offsets;
 }
@@ -206,7 +218,12 @@ async function main() {
       return receive?.(msg);
     });
     await page.addInitScript(() => {
-      window.acquireVsCodeApi = () => ({ postMessage: (msg) => window.toHost(msg) });
+      window.deliveredWheelY = 0;
+      window.acquireVsCodeApi = () => ({ postMessage: msg => {
+        const delivered = window.toHost(msg);
+        if (msg.action?.type === 'wheel') delivered.then(() => { window.deliveredWheelY += msg.action.deltaY; });
+        return delivered;
+      } });
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 1;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
