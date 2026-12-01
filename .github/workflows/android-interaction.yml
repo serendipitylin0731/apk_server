@@ -24,12 +24,14 @@ jobs:
       - name: Prepare the Android 15 device and gesture probe
         shell: bash
         run: |
-          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          sudo usermod -aG kvm "$(id -un)"
+          sudo chgrp kvm /dev/kvm
+          sudo chmod g+rw /dev/kvm
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'emulator' 'build-tools;35.0.0' 'platforms;android-35' 'system-images;android-35;google_apis;x86_64'
           bash test/device/build.sh "$RUNNER_TEMP/probe"
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright-core@1.55.0
       - name: Exercise the preview in Chromium
-        run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"
+        run: sg kvm -c 'NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"'
       - name: Compare the previous release on the same runner
         shell: bash
         run: |
@@ -38,4 +40,4 @@ jobs:
           git archive "$previous" | tar -x -C "$RUNNER_TEMP/baseline"
           ln -s "$GITHUB_WORKSPACE/node_modules" "$RUNNER_TEMP/baseline/node_modules"
           (cd "$RUNNER_TEMP/baseline" && npm run compile)
-          PREVIEW_PROJECT="$RUNNER_TEMP/baseline" NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"
+          sg kvm -c 'PREVIEW_PROJECT="$RUNNER_TEMP/baseline" NODE_PATH="$RUNNER_TEMP/browser/node_modules" node test/device/interaction.cjs "$RUNNER_TEMP/probe/probe.apk"'

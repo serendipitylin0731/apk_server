@@ -206,7 +206,7 @@ class Preview implements vscode.Disposable {
       this.output.appendLine(`画面刷新失败：${message(error)}`);
       if (++this.captureFailures >= 3) {
         this.ready = false; this.error = '无法获取 Android 画面，请查看日志后重新加载。';
-        this.session = undefined; await session.stop(); await this.state();
+        await session.stop(); if (this.session === session) { this.session = undefined; } await this.state();
       }
     } finally {
       this.capturing = false;

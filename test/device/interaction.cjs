@@ -61,7 +61,7 @@ async function main() {
       createOutputChannel: () => ({
         ...noOp,
         appendLine: (v) => {
-          if (/启动 Android|Boot completed in|ERROR|Error: Invalid arguments|无法获取/.test(v))
+          if (/启动 Android|Boot completed in|ERROR|Android 命令|画面刷新|crash|disk space|截图|Failed|快照|signal|terminated|offline|无法获取/i.test(v))
             console.log(v.slice(0, 220));
         }
       }),
@@ -153,6 +153,8 @@ async function main() {
     const color = async (expected, timeout = 10000) => {
       await page.waitForFunction(
         (value) => {
+          const failure = document.querySelector('#error');
+          if (failure && !failure.hidden && failure.textContent) throw new Error(failure.textContent);
           const img = document.querySelector('#screen');
           if (!img || img.closest('[hidden]')) return false;
           const w = img instanceof HTMLCanvasElement ? img.width : img.naturalWidth;
@@ -268,7 +270,7 @@ async function main() {
     await extension.deactivate();
     await browser.close();
     server.close();
-    await fs.rm(work, { recursive: true, force: true });
+    await fs.rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
   }
 }
 main().catch((e) => {
