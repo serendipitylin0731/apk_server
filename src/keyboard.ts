@@ -1,9 +1,11 @@
 import * as path from 'node:path';
 import { delay } from './io';
-import { aborted } from './types';
+import { aborted, message } from './types';
 
 export const keyboardPackage = 'io.github.apkpreview.keyboard';
 const ime = keyboardPackage + '/.PreviewKeyboard';
+const fullIme = keyboardPackage + '/' + keyboardPackage + '.PreviewKeyboard';
+const isHelper = (id: string) => id === ime || id === fullIme;
 const receiver = "'" + ime + "$CommitReceiver'";
 export const keyboardSha256 = '4545fea4f5ce22aed2a1a7e77741f6ad7cddff726a7c6ff49edaeb1df93b2b2d';
 type Adb = (args: string[], signal?: AbortSignal, timeout?: number) => Promise<Buffer>;
@@ -28,6 +30,7 @@ export function canUseInputText(text: string): boolean {
 
 export class GuestKeyboard {
   private installed = false;
+  private registeredId?: string;
   constructor(private readonly adb: Adb, private readonly matchesInstalled: (pkg: string, hash: string, signal: AbortSignal) => Promise<boolean>) {}
 
   private async ensureInstalled(signal: AbortSignal): Promise<void> {
@@ -40,15 +43,59 @@ export class GuestKeyboard {
     this.installed = true;
   }
 
+  private async registered(signal: AbortSignal): Promise<string> {
+    if (this.registeredId) { return this.registeredId; }
+    // PackageManager can finish the install before the input method service
+    // processes PACKAGE_ADDED. Keep the identifier as reported by Android.
+    for (let pause = 100; ; pause = Math.min(500, pause * 2)) {
+      aborted(signal);
+      const list = await this.adb(['shell', 'ime', 'list', '-a', '-s'], signal);
+      const id = list.toString().split(/\r?\n/).map(line => line.trim()).find(isHelper);
+      if (id) { this.registeredId = id; return id; }
+      await delay(pause, signal);
+    }
+  }
+
+  private async configure(command: 'enable' | 'set', signal: AbortSignal): Promise<string> {
+    for (let attempt = 0; ; attempt++) {
+      const id = await this.registered(signal);
+      try {
+        const output = await this.adb(['shell', 'ime', command, id], signal);
+        if (/Unknown input method/i.test(output.toString())) { throw new Error(output.toString().trim()); }
+        return id;
+      } catch (error) {
+        aborted(signal);
+        if (!/Unknown input method/i.test(message(error))) { throw error; }
+        this.registeredId = undefined;
+        if (attempt >= 2) { throw error; }
+        await delay(200 * (attempt + 1), signal);
+      }
+    }
+  }
+
   async commit(text: string, signal: AbortSignal): Promise<void> {
     await this.ensureInstalled(signal);
     const original = (await this.adb(['shell', 'settings', 'get', 'secure', 'default_input_method'], signal)).toString().trim();
     if (!/^[\w.]+\/[\w.$]+$/.test(original)) { throw new Error('无法识别设备当前输入法。'); }
-    const switching = original !== ime;
-    const enabled = !switching || (await this.adb(['shell', 'ime', 'list', '-s'], signal)).toString().trim().split(/\r?\n/).includes(ime);
+    const switching = !isHelper(original);
+    let enabledHere: string | undefined;
+    let restoreDefault = false;
     try {
-      if (!enabled) { await this.adb(['shell', 'ime', 'enable', ime], signal); }
-      if (switching) { await this.adb(['shell', 'ime', 'set', ime], signal); }
+      const timeout = AbortSignal.timeout(20_000);
+      const setup = AbortSignal.any([signal, timeout]);
+      try {
+        await this.registered(setup);
+        if (switching) {
+          const enabled = (await this.adb(['shell', 'ime', 'list', '-s'], setup)).toString().trim().split(/\r?\n/).some(isHelper);
+          if (!enabled) { enabledHere = await this.configure('enable', setup); }
+          restoreDefault = true;
+          await this.configure('set', setup);
+        }
+      } catch (error) {
+        aborted(signal);
+        if (timeout.aborted) { throw new Error('已安装键盘组件，等待 Android 注册并启用输入法超时。'); }
+        throw error;
+      }
       const data = Buffer.from(text, 'utf8').toString('base64');
       // The IME can bind after "ime set" returns. Retry only an explicit
       // no-editor response, never a timeout with an ambiguous commit result.
@@ -64,11 +111,9 @@ export class GuestKeyboard {
     } finally {
       // Stop/recovery waits for the input queue before saving the device. Use
       // an independent timeout so cancellation also gives the guest its IME back.
-      if (switching) {
-        // Component names can contain a dollar sign in nested Java classes.
-        try { await this.adb(['shell', 'ime', 'set', "'" + original + "'"], undefined, 5000); }
-        finally { if (!enabled) { await this.adb(['shell', 'ime', 'disable', ime], undefined, 5000); } }
-      }
+      // Component names can contain a dollar sign in nested Java classes.
+      try { if (restoreDefault) { await this.adb(['shell', 'ime', 'set', "'" + original + "'"], undefined, 5000); } }
+      finally { if (enabledHere) { await this.adb(['shell', 'ime', 'disable', enabledHere], undefined, 5000); } }
     }
   }
 }

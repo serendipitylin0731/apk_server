@@ -4,15 +4,19 @@ import { androidKey, canUseInputText, GuestKeyboard, keyboardPackage, keyboardSh
 
 const original = 'com.android.inputmethod.latin/.LatinIME';
 const helper = keyboardPackage + '/.PreviewKeyboard';
+const fullHelper = keyboardPackage + '/' + keyboardPackage + '.PreviewKeyboard';
 const signal = new AbortController().signal;
 
-function keyboardFixture(results: Array<string | Error>, installed = true, defaultIme = original) {
+function keyboardFixture(results: Array<string | Error>, installed = true, defaultIme = original, reply?: (args: string[]) => string | undefined) {
   const commands: string[][] = [];
   let checks = 0;
   const keyboard = new GuestKeyboard(async args => {
     commands.push(args);
+    const override = reply?.(args);
+    if (override !== undefined) { return Buffer.from(override); }
     if (args.includes('install')) { return Buffer.from('Success\n'); }
     if (args.includes('settings')) { return Buffer.from(defaultIme); }
+    if (args.includes('-a')) { return Buffer.from(helper); }
     if (args.includes('list')) { return Buffer.from(original); }
     if (args.includes('broadcast')) {
       const result = results.shift();
@@ -52,7 +56,50 @@ test('ambiguous broadcast failure redacts user text, restores the IME and never 
   assert.equal(fixture.commands.some(args => args.includes('install')), false);
   assert.deepEqual(fixture.commands.at(-1), ['shell', 'ime', 'disable', helper]);
 
-  const selected = keyboardFixture(['1'], true, helper);
+  const selected = keyboardFixture(['1'], true, fullHelper);
   await selected.keyboard.commit('文本', signal);
-  assert.equal(selected.commands.some(args => args.includes('ime')), false);
+  assert.deepEqual(selected.commands.filter(args => args.includes('ime')), [['shell', 'ime', 'list', '-a', '-s']]);
+});
+
+test('an install succeeds before IME discovery, then both commits use the exact registered ID', async () => {
+  let enumerations = 0;
+  const fixture = keyboardFixture(['1', '1'], false, original, args => {
+    if (args.includes('-a')) { return ++enumerations === 1 ? original : original + '\r\n' + fullHelper + '\r\n'; }
+    if (args.includes('enable')) { assert.equal(enumerations, 2, 'wait for registration before enabling'); }
+  });
+  await fixture.keyboard.commit('北京', signal);
+  await fixture.keyboard.commit('上海', signal);
+  assert.equal(fixture.checks(), 1);
+  assert.equal(fixture.commands.filter(args => args.includes('install')).length, 1);
+  assert.equal(enumerations, 2, 'a verified component is reused across commits');
+  assert.deepEqual(fixture.commands.filter(args => args.includes('enable')).map(args => args.at(-1)), [fullHelper, fullHelper]);
+  assert.equal(fixture.commands.filter(args => args.includes('broadcast')).length, 2);
+});
+
+test('unknown IME during setup refreshes the registry and retries before the only broadcast', async () => {
+  let enables = 0, selections = 0;
+  const unknown = 'Unknown input method ' + helper + ' cannot be enabled for user #0';
+  const fixture = keyboardFixture(['1'], true, original, args => {
+    if (args.includes('enable') && ++enables === 1) { throw new Error(unknown); }
+    if (args.includes('set') && args.at(-1) === helper && ++selections === 1) { return unknown; }
+  });
+  await fixture.keyboard.commit('车票', signal);
+  assert.equal(fixture.commands.filter(args => args.includes('-a')).length, 3);
+  assert.equal(enables, 2);
+  assert.equal(selections, 2);
+  assert.equal(fixture.commands.filter(args => args.includes('broadcast')).length, 1);
+});
+
+test('cancelling IME discovery sends no text and a later attempt reuses the installed APK', async () => {
+  const controller = new AbortController();
+  let available = false;
+  const fixture = keyboardFixture(['1'], false, original, args => {
+    if (args.includes('-a') && !available) { setImmediate(() => controller.abort()); return original; }
+  });
+  await assert.rejects(fixture.keyboard.commit('已取消', controller.signal), { name: 'AbortError' });
+  assert.equal(fixture.commands.some(args => args.includes('enable') || args.includes('broadcast')), false);
+  available = true;
+  await fixture.keyboard.commit('重新输入', signal);
+  assert.equal(fixture.commands.filter(args => args.includes('install')).length, 1);
+  assert.equal(fixture.commands.filter(args => args.includes('broadcast')).length, 1);
 });
