@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { acquireLock, delay } from './io';
 import { run } from './process';
-import { fastScreenshot } from './screenshot';
+import { DisplayStream } from './display-stream';
 import { createAvd, RuntimePaths } from './provision';
 import { prepareSoftwareBoot } from './software-boot';
 import { prepareLinuxGuard } from './linux-guard';
@@ -34,7 +34,8 @@ export class AndroidSession {
   private serverPort = 0;
   private env: NodeJS.ProcessEnv;
   private diagnostics = '';
-  private rawCapture = true;
+  private stream?: DisplayStream;
+  private canStream = true;
   private captureController = new AbortController();
   private control = Promise.resolve();
   private stopPromise?: Promise<void>;
@@ -265,16 +266,24 @@ export class AndroidSession {
     if (changingMode) { await delay(400, signal); }
     this.screenMode = mode;
   }
+  startDisplayStream(width: number, height: number, notify: () => void): void {
+    if (!this.canStream || process.platform !== 'linux' || this.selectedMode !== 'hardware' || this.captureController.signal.aborted) { return; }
+    if (this.stream) { this.stream.touch(); return; }
+    const scale = Math.min(1, 720 / Math.max(width, height));
+    const w = Math.max(2, 2 * Math.round(width * scale / 2)), h = Math.max(2, 2 * Math.round(height * scale / 2));
+    const args = ['-P', String(this.serverPort), '-s', this.serial, 'exec-out', 'screenrecord',
+      '--size', w + 'x' + h, '--output-format=raw-frames', '--time-limit', '15', '-'];
+    const child = spawn(this.runtime.adb, args, { env: this.env, windowsHide: true, stdio: 'pipe' });
+    child.stdin.end();
+    this.stream = new DisplayStream(w, h, child, notify, available => {
+      this.stream = undefined;
+      if (!available) { this.canStream = false; }
+      notify();
+    });
+  }
+  get displayStream(): DisplayStream | undefined { return this.stream; }
+  stopDisplayStream(): void { this.stream?.stop(); }
   async frame(): Promise<Buffer> {
-    if (this.rawCapture && this.selectedMode === 'hardware' && process.platform === 'linux') {
-      const signal = this.captureController.signal;
-      try {
-        const raw = await this.adb(['exec-out', 'screencap'], signal, 15000);
-        const frame = await fastScreenshot(raw);
-        if (frame) { return frame; }
-      } catch { aborted(signal); }
-      this.rawCapture = false;
-    }
     const png = await this.adb(['exec-out', 'screencap', '-p'], this.captureController.signal, this.selectedMode === 'software' ? 60_000 : 15_000);
     if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) { throw new Error('Android 返回了无效的截图。'); }
     return png;
@@ -333,7 +342,7 @@ export class AndroidSession {
   }
   stop(): Promise<void> { return this.stopPromise ??= this.stopInternal(); }
   private async stopInternal(): Promise<void> {
-    this.captureController.abort();
+    this.captureController.abort(); this.stopDisplayStream();
     await this.stopEmulator();
     this.selectedMode = undefined;
     await this.releaseLock?.(); this.releaseLock = undefined;

@@ -79,9 +79,9 @@
       void createImageBitmap(new Blob([data.bytes], { type: 'image/png' })).then(frame => {
         try {
           if (!ready || id <= paintedFrame) return;
-          if (screen.width !== frame.width) screen.width = frame.width;
-          if (screen.height !== frame.height) screen.height = frame.height;
-          context.drawImage(frame, 0, 0); paintedFrame = id;
+          if (screen.width !== data.width) screen.width = data.width;
+          if (screen.height !== data.height) screen.height = data.height;
+          context.drawImage(frame, 0, 0, screen.width, screen.height); paintedFrame = id;
           $('empty').hidden = true; $('device').hidden = false;
         } finally { frame.close(); }
       }).catch(() => { /* Keep the last complete frame until the next capture. */ });

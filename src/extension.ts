@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { ApkCache } from './cache';
+import { encodeRgb } from './screenshot';
 import { AndroidSession, AppInfo } from './android';
 import { RuntimeSetup } from './setup';
 import { CacheEntry, cancelled, isCancelled, message, Mode, Progress, Source } from './types';
@@ -103,7 +104,11 @@ class Preview implements vscode.Disposable {
       case 'input': {
         if (this.ready && !this.busy && data.action && typeof data.action === 'object') {
           const session = this.session;
-          await session?.input(data.action as Parameters<AndroidSession['input']>[0], this.dimensions);
+          const action = data.action as Parameters<AndroidSession['input']>[0];
+          if (action.type === 'pointer' && action.phase !== 'cancel') {
+            session?.startDisplayStream(this.dimensions.width, this.dimensions.height, () => this.requestFrame());
+          }
+          await session?.input(action, this.dimensions);
           if (session && this.session === session) {
             this.interactiveUntil = performance.now() + 650;
             this.requestFrame();
@@ -181,6 +186,7 @@ class Preview implements vscode.Disposable {
       history: this.history.map(entry => ({ id: entry.id, name: entry.source.name, bytes: entry.bytes, lastAccess: entry.lastAccess, current: entry.source.uri === this.source?.uri })) });
   }
   private pauseFrames(): void {
+    this.session?.stopDisplayStream();
     this.generation++; this.frameRequested = false; this.captureFailures = 0; this.previousFrame = undefined;
     clearTimeout(this.timer); this.timer = undefined;
   }
@@ -194,13 +200,17 @@ class Preview implements vscode.Disposable {
   }
   private async capture(session: AndroidSession, panel: vscode.WebviewPanel, generation: number): Promise<void> {
     try {
-      const png = await session.frame();
+      const stream = session.displayStream;
+      const rgb = stream?.take();
+      if (stream && !rgb) { return; }
+      const png = stream && rgb ? await encodeRgb(rgb, stream.width, stream.height) : await session.frame();
+      if (stream !== session.displayStream) { return; }
       if (this.generation !== generation || this.panel !== panel) { return; }
       this.captureFailures = 0;
       if (this.previousFrame?.equals(png)) { return; }
-      this.dimensions = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+      if (!stream) { this.dimensions = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) }; }
       const bytes = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
-      if (await panel.webview.postMessage({ type: 'frame', bytes }) && this.generation === generation) { this.previousFrame = png; }
+      if (await panel.webview.postMessage({ type: 'frame', bytes, ...this.dimensions }) && this.generation === generation) { this.previousFrame = png; }
     } catch (error) {
       if (generation !== this.generation || this.disposed) { return; }
       this.output.appendLine(`画面刷新失败：${message(error)}`);
