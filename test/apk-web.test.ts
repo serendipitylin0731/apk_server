@@ -1,0 +1,75 @@
+import { test } from 'node:test';
+import * as assert from 'node:assert/strict';
+import { parse, type DefaultTreeAdapterTypes as Tree } from 'parse5';
+import { buildApkWebPage } from '../src/apk-web';
+
+const nonce = 'test-web-nonce';
+const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jp1sAAAAASUVORK5CYII=', 'base64');
+function page(html: string, assets: Record<string, string | Buffer> = {}, scripts = false): string {
+  const files = new Map<string, Buffer>([['views/index.html', Buffer.from(html)]]);
+  for (const [file, data] of Object.entries(assets)) { files.set(file, Buffer.from(data)); }
+  return buildApkWebPage('views/index.html', files, nonce, scripts);
+}
+
+function elements(html: string): Tree.Element[] {
+  const queue = [...parse(html).childNodes], result: Tree.Element[] = [];
+  while (queue.length) {
+    const node = queue.pop()!;
+    if ('tagName' in node) { result.push(node); queue.push(...node.childNodes); }
+  }
+  return result;
+}
+
+test('packaged HTML uses the offline web root, stylesheet-relative URLs, sprites and responsive images', () => {
+  const png = pixel;
+  const doc = page('<link rel="stylesheet" href="/css/design.css?ver=4"><body><picture><source srcset="/img/icon.png 2x">' +
+    '<img src="../img/icon.png" style="width:2em"></picture><svg><use href="/icons.svg#next"/></svg><input value="本地">',
+    { 'css/design.css': '.box{background:url(../img/icon.png)}', 'img/icon.png': png,
+      'icons.svg': '<svg><symbol id="next" viewBox="0 0 10 10"><path d="M1 2"/></symbol></svg>' });
+  assert.ok(doc.includes('url("data:image/png;base64,' + png.toString('base64') + '")'));
+  assert.ok(doc.includes('<source srcset="data:image/png;base64,' + png.toString('base64') + ' 2x">'));
+  assert.match(doc, /<svg viewBox="0 0 10 10"><path d="M1 2"><\/path><\/svg>/);
+  assert.match(doc, /<style nonce="test-web-nonce">\[data-apk-css="0"\]\{width:2em\}<\/style>/);
+  assert.ok(doc.includes('value="本地"'));
+});
+
+test('static pages strip active markup, event handlers, navigation, package policies and foreign namespaces', () => {
+  const doc = page('<base href="https://external.test"><meta http-equiv="refresh" content="0;url=https://external.test">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src *"><body onload="run()"><script>bad()</script>' +
+    '<a href="https://external.test/" ping="https://external.test/">outside</a><a href="#local">inside</a>' +
+    '<iframe srcdoc="secret"></iframe><object data="secret"></object><svg><foreignObject><p>secret</p></foreignObject></svg>' +
+    '<form action="https://external.test/"><button formaction="https://external.test/">go</button></form>');
+  assert.doesNotMatch(doc, /<script|\bonload=|https:\/\/external|secret|<iframe|<object|<base|http-equiv="refresh"|default-src \*/);
+  assert.match(doc, /<a href="#local">inside<\/a>/);
+  assert.match(doc, /form-action 'none'/);
+  assert.match(doc, /script-src 'none'/);
+});
+
+test('interactive mode embeds only classic scripts, honors defer and contains raw source in its element', () => {
+  const text = "window.mark = '</SCRIPT><img src=x onerror=bad()>';";
+  const doc = page('<head><script defer src="/scripts/main.js"></script></head><body><input id="q"><script>local()</script>' +
+    '<script src="https://external.test/other.js"></script><script type="module">moduleOnly()</script></body>',
+    { 'scripts/main.js': text }, true);
+  const nodes = elements(doc);
+  assert.equal(nodes.filter(x => x.tagName === 'script').length, 2);
+  assert.ok(nodes.filter(x => x.tagName === 'script').every(e => e.attrs.some(a => a.name === 'nonce' && a.value === nonce)));
+  assert.ok(!nodes.some(e => e.tagName === 'img' || e.attrs.some(a => a.name === 'onerror')));
+  assert.ok(doc.indexOf('local()') < doc.indexOf('window.mark'));
+  assert.doesNotMatch(doc, /moduleOnly\(\)|external\.test|unsafe-eval/);
+  assert.match(doc, /connect-src 'none'/);
+  assert.match(doc, /script-src 'nonce-test-web-nonce'/);
+});
+
+test('bounds nesting and repeated image expansion before building the Webview message', () => {
+  assert.throws(() => page('<section>'.repeat(110) + 'x'), /复杂度/);
+  const big = Buffer.from(pixel);
+  big.writeUInt32BE(2048, 16); big.writeUInt32BE(2048, 20);
+  assert.throws(() => page('<img src="/big.png">'.repeat(3), { 'big.png': big }), /大小或复杂度/);
+  big.writeUInt32BE(60000, 16);
+  assert.doesNotMatch(page('<img src="/big.png">', { 'big.png': big }), /data:image\/png/);
+  assert.doesNotMatch(page('<img src="data:image/png;base64,' + big.toString('base64') + '">'), /data:image\/png/);
+  const vector = page('<img src="/icon.svg">', { 'icon.svg': '<svg width="12" height="10"><filter id="burst"/><rect width="12" height="10"/></svg>' });
+  const encoded = /data:image\/svg\+xml;base64,([^"]+)/.exec(vector)?.[1];
+  assert.ok(encoded);
+  assert.doesNotMatch(Buffer.from(encoded, 'base64').toString(), /filter/);
+});

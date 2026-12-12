@@ -1,12 +1,7 @@
-// Run in one process so tests also work in restricted containers that cannot
-// pass the Node test runner protocol through subprocess pipes.
+// All tests use local files, synthetic archives, or mocked HTTP and VS Code services.
 import './cache.test';
 import './download.test';
-import './runtime.test';
-import './keyboard.test';
-import './screenshot.test';
-import './acceleration.test';
-import './software-boot.test';
-import './linux-guard.test';
-import './activation.test';
-import './wsl-memory.test';
+import './apk-resources.test';
+import './apk-layout.test';
+import './apk-web.test';
+import './local-editor.test';

@@ -1,0 +1,73 @@
+import { test } from 'node:test';
+import * as assert from 'node:assert/strict';
+import { parseApkResources, parseApkXml } from '../src/apk-resources';
+
+function block(type: number, headerBytes: number, size: number): Buffer {
+  const b = Buffer.alloc(size);
+  b.writeUInt16LE(type); b.writeUInt16LE(headerBytes, 2); b.writeUInt32LE(size, 4);
+  return b;
+}
+function pool(values: string[]): Buffer {
+  const offsets: number[] = [], strings: Buffer[] = [];
+  let bytes = 0;
+  for (const value of values) {
+    const text = Buffer.from(value);
+    offsets.push(bytes); strings.push(Buffer.from([value.length, text.length]), text, Buffer.alloc(1));
+    bytes += 3 + text.length;
+  }
+  const start = 28 + 4 * values.length;
+  const b = block(1, 28, (start + bytes + 3) & ~3);
+  b.writeUInt32LE(values.length, 8); b.writeUInt32LE(256, 16); b.writeUInt32LE(start, 20);
+  offsets.forEach((offset, index) => b.writeUInt32LE(offset, 28 + 4 * index));
+  Buffer.concat(strings).copy(b, start);
+  return b;
+}
+
+test('plain layouts canonicalize Android attributes, preserve text, and reject entity declarations', () => {
+  const layout = parseApkXml(Buffer.from('<LinearLayout xmlns:x="http://schemas.android.com/apk/res/android"><TextView x:text="你好 &amp; hi">body</TextView></LinearLayout>'));
+  assert.equal(layout.children[0].attributes['android:text'], '你好 & hi');
+  assert.equal(layout.children[0].text, 'body');
+  assert.throws(() => parseApkXml(Buffer.from('<!DOCTYPE a><a/>')));
+  assert.throws(() => parseApkXml(Buffer.from('<a>'.repeat(100) + '</a>'.repeat(100))));
+});
+
+test('compiled XML decodes a typed attribute and rejects an attribute stride outside its chunk', () => {
+  const strings = pool(['TextView', 'http://schemas.android.com/apk/res/android', 'textSize']);
+  const start = block(0x102, 16, 56), end = block(0x103, 16, 24);
+  start.writeUInt32LE(0xffffffff, 16); // name index 0
+  start.writeUInt16LE(20, 24); start.writeUInt16LE(20, 26); start.writeUInt16LE(1, 28);
+  start.writeUInt32LE(1, 36); start.writeUInt32LE(2, 40); start.writeUInt32LE(0xffffffff, 44);
+  start.writeUInt16LE(8, 48); start[51] = 5; start.writeUInt32LE((18 << 8) | 2, 52);
+  end.writeUInt32LE(0xffffffff, 16);
+  const xml = block(3, 8, 8 + strings.length + start.length + end.length);
+  Buffer.concat([strings, start, end]).copy(xml, 8);
+  assert.equal(parseApkXml(xml).attributes['android:textSize'], '18sp');
+  xml.writeUInt16LE(700, 8 + strings.length + 26);
+  assert.throws(() => parseApkXml(xml), /属性边界/);
+});
+
+test('resource catalog resolves sparse compact layout entries and follows aliases to optimized paths', () => {
+  const paths = pool(['res/aB.xml', 'res/../bad.xml']), types = pool(['layout']), keys = pool(['screen', 'alias', 'bad']);
+  const header = 24, count = 3, entries = header + count * 4;
+  const chunk = block(0x201, header, entries + count * 8);
+  chunk[8] = 1; chunk[9] = 1;
+  chunk.writeUInt32LE(count, 12); chunk.writeUInt32LE(entries, 16); chunk.writeUInt32LE(4, 20);
+  for (let i = 0; i < count; i++) {
+    chunk.writeUInt16LE(10 + i, header + i * 4); chunk.writeUInt16LE(i * 2, header + i * 4 + 2);
+    const p = entries + i * 8;
+    chunk.writeUInt16LE(i, p); chunk.writeUInt16LE(((i === 1 ? 1 : 3) << 8) | 8, p + 2);
+    chunk.writeUInt32LE([0, 0x7f01000a, 1][i], p + 4);
+  }
+  const pkg = block(0x200, 288, 288 + types.length + keys.length + chunk.length);
+  pkg.writeUInt32LE(0x7f, 8); pkg.writeUInt32LE(288, 268); pkg.writeUInt32LE(288 + types.length, 276);
+  Buffer.concat([types, keys, chunk]).copy(pkg, 288);
+  const table = block(2, 12, 12 + paths.length + pkg.length);
+  table.writeUInt32LE(1, 8); Buffer.concat([paths, pkg]).copy(table, 12);
+  const resources = parseApkResources(table);
+  assert.equal(resources.resolve('@0x7f01000b'), 'res/aB.xml');
+  assert.equal(resources.resolve('@layout/screen'), 'res/aB.xml');
+  assert.equal(resources.resolve('@string/missing'), '@string/missing');
+  assert.deepEqual(resources.layouts(), [{ name: 'screen', path: 'res/aB.xml' }, { name: 'alias', path: 'res/aB.xml' }]);
+  assert.throws(() => parseApkResources(table.subarray(0, 100)));
+  assert.deepEqual(parseApkResources().layouts(), []);
+});

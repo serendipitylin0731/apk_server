@@ -2,8 +2,8 @@
   "name": "apk-preview",
   "displayName": "APK Preview",
   "icon": "media/icon.png",
-  "description": "在 VS Code 中安装并交互预览 APK，自动准备 Android 运行环境，支持手机 / 平板与最近使用缓存。",
-  "version": "0.6.3",
+  "description": "在 VS Code 本地拆包预览 APK 的网页和布局，支持手机 / 平板和最近使用缓存。",
+  "version": "1.0.0",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {
@@ -20,12 +20,12 @@
   "keywords": [
     "apk",
     "android",
-    "emulator",
+    "webview",
     "preview"
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
-    "onStartupFinished"
+    "onCustomEditor:apkPreview.editor"
   ],
   "extensionKind": [
     "workspace"
@@ -40,7 +40,7 @@
     "customEditors": [
       {
         "viewType": "apkPreview.editor",
-        "displayName": "APK 安装预览",
+        "displayName": "APK 本地预览",
         "selector": [
           {
             "filenamePattern": "*.apk"
@@ -53,10 +53,6 @@
       }
     ],
     "commands": [
-      {
-        "command": "apkPreview.prepareRuntime",
-        "title": "APK Preview: 准备 Android 运行环境"
-      },
       {
         "command": "apkPreview.open",
         "title": "APK Preview: 选择 APK 预览"
@@ -78,58 +74,6 @@
           "group": "navigation"
         }
       ]
-    },
-    "configuration": {
-      "title": "APK Preview",
-      "properties": {
-        "apkPreview.runtimeDirectory": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "description": "共享 Android 运行环境的绝对目录。首次激活发现缺少组件时提示选择下载目录，所有工作区共用，重启和升级插件后继续复用。可指定空间充足的磁盘，例如 E:\\apk_server\\runtime。"
-        },
-        "apkPreview.quickBoot": {
-          "type": "boolean",
-          "default": true,
-          "description": "Linux 硬件加速模式关闭预览时保存设备快照，再次加载时恢复。关闭后始终冷启动；纯软件模式和 Windows 当前使用冷启动。"
-        },
-        "apkPreview.acceleration": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "software",
-            "hardware"
-          ],
-          "default": "auto",
-          "description": "auto 自动检测系统加速；不可用或加速启动失败时尝试软件模式（实验性，部分 Windows 主机无法运行）。"
-        },
-        "apkPreview.bootTimeoutSeconds": {
-          "type": "number",
-          "default": 900,
-          "minimum": 60,
-          "maximum": 3600,
-          "description": "Android 首次启动超时（秒）。纯软件模式可能需要较长时间。"
-        },
-        "apkPreview.frameIntervalMs": {
-          "type": "number",
-          "default": 500,
-          "minimum": 200,
-          "maximum": 5000,
-          "description": "空闲画面的刷新间隔（毫秒）。触控后立即请求截图，实际刷新速度取决于设备和通信耗时。"
-        },
-        "apkPreview.androidApi": {
-          "type": "number",
-          "default": 35,
-          "enum": [
-            30,
-            33,
-            34,
-            35,
-            36
-          ],
-          "description": "自动下载的 Android 系统 API。切换 API 后会下载新的运行环境。"
-        }
-      }
     }
   },
   "scripts": {
@@ -138,13 +82,12 @@
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "tsc -p tsconfig.test.json && node .test-out/test/run.js",
     "vscode:prepublish": "npm run compile",
-    "package": "node scripts/package.cjs",
+    "package": "tsc -p tsconfig.json && node scripts/package.cjs",
     "release:version": "node scripts/version.cjs"
   },
   "dependencies": {
-    "@grpc/grpc-js": "1.14.7",
-    "@grpc/proto-loader": "0.8.1",
     "@xmldom/xmldom": "0.9.12",
+    "parse5": "7.3.0",
     "yauzl": "3.4.0"
   },
   "devDependencies": {

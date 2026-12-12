@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import * as fs from 'node:fs/promises';
+import fs from 'node:fs/promises';
 import { readdirSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -35,6 +35,41 @@ test('LRU cache keeps five APKs, updates on hits, and evicts before the sixth tr
   assert.equal((await fs.readdir(cache.directory)).filter(name => name.endsWith('.apk')).length, 5);
   assert.ok(entries[0].lastAccess > entries[1].lastAccess);
 });
+
+test('unchanged APKs skip full reads only within the host which verified the inode', async t => {
+  const { cache, root, sources } = await setup(t);
+  const source = sources[0];
+  const first = await cache.get(source, () => {});
+  const file = cache.file(first);
+  const open = t.mock.method(fs, 'open');
+  const reads = () => open.mock.calls.filter(call => call.arguments[0] === file).length;
+
+  const hot = await cache.get(source, () => {});
+  assert.ok(hot.lastAccess > first.lastAccess);
+  assert.equal(reads(), 0, 'freshly transferred APK already has a verified identity');
+
+  const other = new ApkCache(root);
+  await other.get(source, () => {});
+  assert.equal(reads(), 1, 'another host reads the complete cache file once');
+  await other.get(source, () => {});
+  assert.equal(reads(), 1);
+
+  // Replace the inode with different content of exactly the same length.
+  const original = await fs.readFile(file);
+  const corrupt = Buffer.from(original); corrupt[0] ^= 0xff;
+  const previous = await fs.stat(file);
+  await fs.writeFile(file + '.replacement', corrupt);
+  await fs.utimes(file + '.replacement', previous.atime, previous.mtime);
+  await fs.rename(file + '.replacement', file);
+  const repaired = await cache.get(source, () => {});
+  assert.equal(reads(), 2, 'a replacement with the same size and timestamp is checked');
+  assert.deepEqual(await fs.readFile(cache.file(repaired)), original);
+
+  let recopied = false;
+  await cache.get(source, (_stage, progress) => { if (progress) { recopied = true; } }, undefined, true);
+  assert.equal(recopied, true);
+});
+
 test('parallel requests serialize and never leave more than five APKs', async t => {
   const { cache, sources } = await setup(t);
   const otherHost = new ApkCache(path.dirname(path.dirname(cache.directory)));
