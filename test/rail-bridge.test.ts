@@ -10,19 +10,19 @@ import { checkServiceMemory } from '../src/python-service';
 import { downloadRail, downloadTimetable, timetableUrl } from '../src/rail-network';
 import { mockHttp, type HttpFixture, zip } from './helpers';
 
-test('only the matching app, version and entry can attach Python, never sending the payload to the frame', async t => {
+test('compatible API, version and service entry work across package IDs without sending the payload to the frame', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-rail-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const file = path.join(directory, 'fixture.apk');
   const requirements = zip({ 'fixture.pyc': 'private dependency' });
-  const read = async (pkg: string, version: string, runtime: boolean) => {
+  const read = async (pkg: string, version: string, runtime: boolean, api = true) => {
     const modules: Record<string, string> = {
       'web/index.html': '<script src="/app.js"></script>',
-      'web/app.js': 'fetch("/api/live/catalog")',
+      'web/app.js': api ? 'fetch("/api/live/catalog"); const routes = ["/api/live/jobs","/api/live/estimate","X-Ticket-Plan"];' : 'fetch("/other")',
       'web/train-prefix-guide.html': '<main>guide</main><script>guideOnly()</script>',
-      'ticket_plan_mobile/bootstrap/output_gtfs.zip': 'timetable'
+      'regional/example/bootstrap/output_gtfs.zip': 'timetable'
     };
-    if (runtime) { modules['ticket_plan_mobile/runtime.pyc'] = 'private application'; }
+    if (runtime) { modules['regional/example/runtime.pyc'] = 'start private application'; }
     await fs.writeFile(file, zip({
       'AndroidManifest.xml': `<manifest package="${pkg}"><application/></manifest>`,
       'assets/chaquopy/build.json': JSON.stringify({ python_version: version }),
@@ -36,8 +36,8 @@ test('only the matching app, version and entry can attach Python, never sending 
     assert.equal(home.page.match(/<script\b/g)?.length, home.rail ? 2 : 1);
     return home.rail;
   };
-  assert.equal(await read('example.wrong', '3.13', true), undefined);
-  const pkg = 'com.ticketplan.rail';
+  assert.equal(await read('org.demo.regional', '3.13', true, false), undefined);
+  const pkg = 'org.demo.regional';
   for (const result of [await read(pkg, '3.12', true), await read(pkg, '3.13', false)]) {
     assert.ok(result && 'unavailable' in result);
   }
@@ -117,7 +117,7 @@ test('the port forwards the real estimate, job and stop requests, preserving hea
 });
 
 test('the service rejects unexpected routes, header injection and oversized payloads before starting Python', async () => {
-  const bridge = new RailBridge({ app: Buffer.alloc(0), requirements: Buffer.alloc(0) }, 'no-runtime', 'no-workspace', false);
+  const bridge = new RailBridge({ module: 'sample.runtime', mode: 'http', app: Buffer.alloc(0), requirements: Buffer.alloc(0) }, 'no-runtime', 'no-workspace', false);
   const valid = { method: 'GET', path: '/health', body: '', localUI: false };
   try {
     for (const invalid of [{ method: 'DELETE' }, { path: '/api/live/jobs/not-an-id' }, { path: '/api/live/estimate' },

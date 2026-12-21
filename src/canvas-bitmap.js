@@ -64,6 +64,7 @@ module.exports = function bitmap(env) {
       return wrap(image);
     } catch { return 0; }
   }
+  env.decodeImage = decode;
   function pixels(b, dest, start, stride, x, y, w, h) {
     if (!valid(w, h) || x < 0 || y < 0 || x + w > b.width || y + h > b.height) throw env.error('IllegalArgumentException');
     const rgba = context(b).getImageData(x, y, w, h).data;
@@ -77,7 +78,8 @@ module.exports = function bitmap(env) {
     const [x, y, z, opts] = a;
     switch (name) {
       case '<init>': return;
-      case 'decodeStream': return decode(x.stream.bytes);
+      case 'decodeResource': return env.drawable(y) || env.asset(env.resource(y)).then(bytes => decode(bytes, z));
+      case 'decodeStream': return decode(x.stream.bytes, z);
       case 'decodeByteArray': return decode(x.subarray(y, y + z), opts);
       case 'getWidth': return o.width;
       case 'getHeight': return o.height;

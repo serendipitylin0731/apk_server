@@ -38,7 +38,7 @@ function displayText(value: string): string {
   return escape(value.length > 2048 ? value.slice(0, 2048) + '…' : value);
 }
 
-export function buildApkLayout(bytes: Buffer, table: ApkResourceTable, nonce: string): string {
+export function buildApkLayout(bytes: Buffer, table: Pick<ApkResourceTable, 'resolve'>, nonce: string): string {
   if (!/^[a-zA-Z0-9+/_=-]{1,128}$/.test(nonce)) throw new Error('预览样式验证失败');
   const root = parseApkXml(bytes), markup: string[] = [], rules: string[] = [];
   let nodes = 0, length = 0;

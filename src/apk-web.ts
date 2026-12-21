@@ -1,3 +1,5 @@
+import { linkModules } from './apk-modules';
+import { installWebResources } from './apk-web-runtime';
 import * as path from 'node:path';
 import { defaultTreeAdapter, parse, type DefaultTreeAdapterTypes as Tree } from 'parse5';
 
@@ -165,6 +167,15 @@ export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer
   if (!source) { throw new Error('找不到所选网页。'); }
   if (source.length > 256 * kib) { tooLarge(); }
 
+  const links = !parameters.length && /<a\s[^>]{0,512}\bhref\s*=\s*["']?[^\s"']{1,256}\.html?\b/i.test(source.toString('utf8'));
+  const resources: [string, string, string][] = [];
+  let dataBytes = 0, storage = false;
+  for (const [file, bytes] of files) {
+    if (/\.(?:html?|m?js)$/i.test(file)) storage ||= bytes.includes('localStorage') || bytes.includes('sessionStorage');
+    if (!/\.(?:json|txt|csv|tsv)$/i.test(file) || bytes.length + dataBytes > 1024 * kib) continue;
+    dataBytes += bytes.length;
+    resources.push([file, file.endsWith('.json') ? 'application/json' : 'text/plain;charset=utf-8', bytes.toString('base64')]);
+  }
   const out: string[] = [], deferred: string[] = [], styles: string[] = [];
   const sprites = new Map<string, Map<string, Tree.Element>>();
   let outputBytes = 0, resourceBytes = 0, refs = 0, visits = 0;
@@ -232,14 +243,18 @@ export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer
     const type = (attr(e, 'type') ?? '').trim().toLowerCase();
     if (!['', 'text/javascript', 'application/javascript', 'module'].includes(type)) { return; }
     const src = attr(e, 'src');
-    let text: string;
+    let text: string, origin = entry;
     if (src !== undefined) {
       const file = local(entry, src)?.file;
       const data = file && /\.m?js$/i.test(file) ? files.get(file) : undefined;
       if (!data) { return; }
       if (data.length > 768 * kib) { tooLarge(); }
+      origin = file!;
       spend(data.length); text = data.toString('utf8');
     } else { text = raw(e); }
+    if (type === 'module') {
+      text = linkModules(origin, text, files, (base, ref) => local(base, ref)?.file, spend);
+    }
     // Never let an external source file change the HTML tokenizer's script state.
     text = text.replace(/<\/script/gi, match => '<\\/' + match.slice(2)).replace(/<!--/g, '<\\!--');
     const tag = '<script nonce="' + nonce + '"' + (type === 'module' ? ' type="module"' : '') + '>' + text + '</script>';
@@ -321,10 +336,15 @@ export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer
         continue;
       }
       if (name === 'href' && tag === 'a' && /^#[\w.-]+$/.test(value)) { write(' href="' + escape(value) + '"'); continue; }
+      if (links && name === 'href' && tag === 'a') {
+        const target = local(base, value)?.file;
+        if (target && /\.html?$/i.test(target) && files.has(target)) write(' href="#" data-apk-target="' + escape(target) + '"');
+        continue;
+      }
       if (name === 'method' && tag === 'form' && value === 'dialog') { write(' method="dialog"'); continue; }
       if ((tag === 'canvas' || svg) && (name === 'width' || name === 'height') &&
           !/^(?:\d{1,3}(?:\.\d+)?(?:px|%)?|1[0-9]{3}(?:px)?)$/.test(value)) { continue; }
-      if (prefix || name === 'data-apk-css' || name === 'type' && tag === 'input' && /^(file|image)$/i.test(value)) { continue; }
+      if (prefix || name === 'data-apk-css' || name === 'data-apk-target' || name === 'type' && tag === 'input' && /^(file|image)$/i.test(value)) { continue; }
       if (name === 'id' || name === 'class' || /^(?:data|aria)-[a-z\d_-]+$/.test(name) || (svg ? safePaint(name, value) : htmlAttrs.has(name))) {
         write(' ' + name + '="' + escape(value) + '"');
       }
@@ -335,6 +355,10 @@ export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer
       // URL and the opaque frame rejects navigation with a SecurityError.
       write('<meta charset="utf-8">' + meta(policy) + meta(authorized) + '<base href="about:srcdoc">' +
         '<meta name="viewport" content="width=device-width,initial-scale=1">');
+      if (resources.length || links || storage && !parameters.length) {
+        const args = JSON.stringify([entry, resources, links]).replace(/</g, '\\u003c');
+        write('<script nonce="' + nonce + '">(' + installWebResources.toString() + ')(...' + args + ');</script>');
+      }
       if (setup) {
         const args = JSON.stringify(parameters).replace(/</g, '\\u003c');
         write('<script nonce="' + nonce + '">(' + setup.toString() + ')(...' + args + ');</script>');

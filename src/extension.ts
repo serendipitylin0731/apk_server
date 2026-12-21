@@ -6,6 +6,7 @@ import type { LocalApk, PageDocument } from './local-apk';
 import { aborted, CacheEntry, cancelled, isCancelled, message, Mode, Progress, Source } from './types';
 import { webviewHtml } from './webview';
 import type { CanvasBridge } from './canvas-bridge';
+import type { ApiBridge } from './apk-service';
 import type { RailBridge } from './rail-bridge';
 
 const viewType = 'apkPreview.editor';
@@ -54,7 +55,7 @@ class Preview implements vscode.Disposable {
   private busy = false;
   private error?: string;
   private abort?: AbortController;
-  private service?: { id: number; bridge: RailBridge | CanvasBridge; searching: boolean };
+  private service?: { id: number; bridge: RailBridge | ApiBridge | CanvasBridge; searching: boolean };
   private serviceSequence = 0;
   private lastNotification = 0;
   private serviceCleanup = Promise.resolve();
@@ -168,14 +169,17 @@ class Preview implements vscode.Disposable {
         if (data.mode === 'phone' || data.mode === 'tablet') { this.mode = data.mode; await this.state(); }
         break;
       case 'localPage': {
-        const local = this.loaded;
+        const panel = this.panel, local = this.loaded;
         const previous = this.rendered?.state;
         if (this.busy || !local || !previous) { return; }
         const id = data.id;
         if (typeof id !== 'string' || !previous.pages.some(page => page.id === id)) { return; }
         this.enqueue(async () => {
           if (this.loaded !== local || !this.rendered) { return; }
-          this.rendered = this.render(local, id); this.error = undefined;
+          const name = previous.pages.find(page => page.id === id)?.deferred;
+          const next = name ? await local.apk.activity(name, this.nonce) : this.render(local, id);
+          if (this.loaded !== local || !this.rendered || this.panel !== panel) return;
+          this.rendered = next; this.error = undefined;
           await this.state(); await this.document();
         });
         break;
@@ -276,11 +280,18 @@ class Preview implements vscode.Disposable {
     this.stopService();
     const generation = this.serviceSequence;
     if (rendered.canvas && this.loaded && vscode.workspace.isTrusted) {
-      const { id, sha256 } = this.loaded;
+      const { id, sha256, apk } = this.loaded;
       const { CanvasBridge } = await import('./canvas-bridge');
       await this.serviceCleanup;
       if (this.serviceSequence !== generation || this.panel !== panel || this.rendered !== rendered) { return; }
-      this.service = { id: generation, bridge: new CanvasBridge(rendered.canvas, root, id, sha256), searching: false };
+      this.service = { id: generation, bridge: new CanvasBridge(rendered.canvas, root, id, sha256,
+        (name, signal) => apk.activity(name, this.nonce, signal)), searching: false };
+    } else if (rendered.api && vscode.workspace.isTrusted) {
+      const { ApiBridge } = await import('./apk-service');
+      await this.serviceCleanup;
+      if (this.serviceSequence !== generation || this.panel !== panel || this.rendered !== rendered) return;
+      const runtime = path.join(this.context.extensionUri.fsPath, 'dist', 'python');
+      this.service = { id: generation, bridge: new ApiBridge(rendered.api, runtime, root), searching: false };
     } else if (rendered.rail && vscode.workspace.isTrusted) {
       const { RailBridge } = await import('./rail-bridge');
       await this.serviceCleanup;
@@ -289,7 +300,7 @@ class Preview implements vscode.Disposable {
       this.service = { id: generation, bridge: new RailBridge(rendered.rail, runtime, root, refresh), searching: false };
     }
     const sent = await panel.webview.postMessage({ type: 'localDocument', page: rendered.page,
-      scripts: rendered.state.kind === 'web' || !!rendered.canvas, canvas: !!rendered.canvas, visible: panel.visible, serviceId: this.service?.id });
+      scripts: rendered.state.kind === 'web' || !!rendered.canvas, canvas: !!rendered.canvas, rail: !!rendered.rail, visible: panel.visible, serviceId: this.service?.id });
     if (!sent && this.serviceSequence === generation) { this.stopService(); }
   }
 

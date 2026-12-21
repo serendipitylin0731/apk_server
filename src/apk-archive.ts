@@ -6,6 +6,7 @@ import { aborted } from './types';
 // sequential and bounded. Native libraries are never loaded.
 export class ApkArchive {
   private readonly files = new Map<string, yauzl.Entry>();
+  readonly markers = new Set<string>();
   readonly abis = new Set<string>();
   private constructor(private readonly zip: yauzl.ZipFile) {}
 
@@ -38,10 +39,16 @@ export class ApkArchive {
           if ((type === 0 || type === 8) && name.length <= 1024 && !/[\\\u0000-\u001f]/.test(name) && !name.split('/').some(part => !part || part === '.' || part === '..')) {
             const abi = /^lib\/([\w-]{1,40})\/[^/]+\.so$/.exec(name)?.[1];
             if (abi) { archive.abis.add(abi); }
-            if (/^(?:AndroidManifest\.xml|resources\.arsc|assets\/chaquopy\/(?:app\.imy|requirements-common\.imy|build\.json)|ticket_plan_mobile\/runtime\.pyc)$/.test(name)
-              || name === 'ticket_plan_mobile/bootstrap/output_gtfs.zip' || name === 'classes.dex'
-              || /^(?:assets\/.+\.(?:tsv|txt)|res\/.+\.(?:mp3|wav))$/.test(name)
-              || /\.(?:xml|html?|css|js|mjs|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf)$/i.test(name)) {
+            if (/^(?:assets\/flutter_assets\/|lib\/[^/]+\/libflutter\.so$)/.test(name)) archive.markers.add('Flutter');
+            if (/^(?:assets\/bin\/Data\/|lib\/[^/]+\/lib(?:unity|il2cpp)\.so$)/.test(name)) archive.markers.add('Unity');
+            if (/^(?:assets\/index\.android\.bundle|lib\/[^/]+\/lib(?:hermes|reactnative|reactnativejni)\.so)$/.test(name)) archive.markers.add('React Native');
+            if (/^META-INF\/androidx\.compose\./.test(name)) archive.markers.add('Jetpack Compose');
+            if (/^assets\/chaquopy\//.test(name)) archive.markers.add('Chaquopy');
+            if (/^assets\/(?:www\/cordova\.js|capacitor\.config\.json)$/.test(name)) archive.markers.add('WebView');
+            if (/^(?:AndroidManifest\.xml|resources\.arsc|assets\/chaquopy\/(?:app\.imy|requirements-common\.imy|build\.json))$/.test(name)
+              || /(?:^|\/)bootstrap\/output_gtfs\.zip$/.test(name) || /\.pyc?$/.test(name) || /^classes(?:[2-9]|[1-9]\d{1,3})?\.dex$/.test(name)
+              || /^(?:assets|res)\/.+\.(?:tsv|txt|csv|json|properties|bin|dat|mp3|wav|ogg|m4a|aac|avif|bmp)$/i.test(name)
+              || /\.(?:xml|html?|css|js|mjs|json|csv|txt|tsv|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf)$/i.test(name)) {
               if (archive.files.has(name)) { finish(new Error('安装包包含重复的资源路径。')); return; }
               archive.files.set(name, item);
             }

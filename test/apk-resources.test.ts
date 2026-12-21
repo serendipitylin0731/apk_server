@@ -39,10 +39,13 @@ test('compiled XML decodes a typed attribute and rejects an attribute stride out
   start.writeUInt32LE(1, 36); start.writeUInt32LE(2, 40); start.writeUInt32LE(0xffffffff, 44);
   start.writeUInt16LE(8, 48); start[51] = 5; start.writeUInt32LE((18 << 8) | 2, 52);
   end.writeUInt32LE(0xffffffff, 16);
-  const xml = block(3, 8, 8 + strings.length + start.length + end.length);
-  Buffer.concat([strings, start, end]).copy(xml, 8);
+  const mapping = block(0x180, 8, 20);
+  mapping.writeUInt32LE(0x01010095, 16);
+  const xml = block(3, 8, 8 + strings.length + mapping.length + start.length + end.length);
+  Buffer.concat([strings, mapping, start, end]).copy(xml, 8);
   assert.equal(parseApkXml(xml).attributes['android:textSize'], '18sp');
-  xml.writeUInt16LE(700, 8 + strings.length + 26);
+  assert.equal(parseApkXml(xml, true).attributeIds?.[0x01010095], 'android:textSize');
+  xml.writeUInt16LE(700, 8 + strings.length + mapping.length + 26);
   assert.throws(() => parseApkXml(xml), /属性边界/);
 });
 
@@ -70,4 +73,26 @@ test('resource catalog resolves sparse compact layout entries and follows aliase
   assert.deepEqual(resources.layouts(), [{ name: 'screen', path: 'res/aB.xml' }, { name: 'alias', path: 'res/aB.xml' }]);
   assert.throws(() => parseApkResources(table.subarray(0, 100)));
   assert.deepEqual(parseApkResources().layouts(), []);
+});
+
+test('array resources expose string and integer values and bound the number of map entries', () => {
+  const strings = pool(['Sun', 'Moon']), types = pool(['array']), keys = pool(['labels']);
+  const chunk = block(0x201, 24, 28 + 16 + 3 * 12);
+  chunk[8] = 1;
+  chunk.writeUInt32LE(1, 12); chunk.writeUInt32LE(28, 16); chunk.writeUInt32LE(4, 20);
+  chunk.writeUInt16LE(16, 28); chunk.writeUInt16LE(1, 30); chunk.writeUInt32LE(3, 40);
+  for (let i = 0; i < 3; i++) {
+    const offset = 44 + 12 * i;
+    chunk.writeUInt32LE(0x01000000 + i, offset);
+    chunk.writeUInt16LE(8, offset + 4); chunk[offset + 7] = i < 2 ? 3 : 16;
+    chunk.writeUInt32LE(i, offset + 8);
+  }
+  const pkg = block(0x200, 288, 288 + types.length + keys.length + chunk.length);
+  pkg.writeUInt32LE(0x7f, 8); pkg.writeUInt32LE(288, 268); pkg.writeUInt32LE(288 + types.length, 276);
+  Buffer.concat([types, keys, chunk]).copy(pkg, 288);
+  const table = block(2, 12, 12 + strings.length + pkg.length);
+  table.writeUInt32LE(1, 8); Buffer.concat([strings, pkg]).copy(table, 12);
+  assert.deepEqual(parseApkResources(table).array(0x7f010000), ['Sun', 'Moon', '2']);
+  table.writeUInt32LE(1000, table.length - chunk.length + 40);
+  assert.throws(() => parseApkResources(table), /数组资源边界/);
 });

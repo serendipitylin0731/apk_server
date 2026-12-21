@@ -2,8 +2,8 @@
   "name": "apk-preview",
   "displayName": "APK Preview",
   "icon": "media/icon.png",
-  "description": "在 VS Code 预览 APK 网页和布局，试玩「咩咩山谷」或测试「轨迹」行程规划，支持手机和横屏平板切换。",
-  "version": "1.4.0",
+  "description": "在 VS Code 本地交互预览 APK 中的 Android 控件、Canvas、网页和 XML 布局，切换手机或平板视图，查看兼容性和运行限制。",
+  "version": "1.5.0",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {
@@ -87,6 +87,7 @@
   },
   "dependencies": {
     "@xmldom/xmldom": "0.9.12",
+    "acorn": "8.19.2",
     "parse5": "7.3.0",
     "yauzl": "3.4.0"
   },

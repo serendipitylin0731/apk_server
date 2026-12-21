@@ -6,6 +6,7 @@ import email.message
 import gc
 import http.client
 import http.server
+import importlib
 import importlib.util
 import io
 import itertools
@@ -171,14 +172,18 @@ class Exchange:
 class PipeServer(http.server.ThreadingHTTPServer):
     """Keep the application's handler and threading model, replace TCP ingress."""
 
+    rail_runtime = None
+    ready = threading.Event()
+
     def __init__(self, address, handler):
-        if address[0] != "127.0.0.1":
+        if address[0] not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError("non-local application server")
         socketserver.BaseServer.__init__(self, address, handler)
         self.server_name, self.server_port = address
         self.timetable_lock = threading.Lock()
 
-    def serve_forever(self):
+    def serve_forever(self, poll_interval=0.5):
+        self.ready.set()
         while True:
             self.process_request(incoming.get(), ("127.0.0.1", 0))
 
@@ -199,7 +204,7 @@ class PipeServer(http.server.ThreadingHTTPServer):
         try:
             exchange = Exchange(request)
             route = request["path"].partition("?")[0]
-            runtime = sys.modules["ticket_plan_mobile.runtime"]
+            runtime = self.rail_runtime
             if (getattr(runtime, "_community_data", None) is not None and
                     route in {"/api/datasets", "/api/stations", "/api/community/refresh"}):
                 with self.timetable_lock:
@@ -228,6 +233,51 @@ def compact_timetable_json():
     json.dump = write
 
 
+def handle_wsgi(application, message):
+    """Serve one bounded JSON or text request without binding a socket."""
+    body = message["body"].encode("utf-8")
+    path, _, query = message["path"].partition("?")
+    environ = {
+        "REQUEST_METHOD": message["method"], "SCRIPT_NAME": "", "PATH_INFO": path,
+        "QUERY_STRING": query, "SERVER_NAME": "127.0.0.1", "SERVER_PORT": "80",
+        "SERVER_PROTOCOL": "HTTP/1.0", "HTTP_HOST": "127.0.0.1",
+        "CONTENT_TYPE": "application/json", "CONTENT_LENGTH": str(len(body)),
+        "wsgi.version": (1, 0), "wsgi.url_scheme": "http", "wsgi.input": io.BytesIO(body),
+        "wsgi.errors": sys.stderr, "wsgi.multithread": False,
+        "wsgi.multiprocess": False, "wsgi.run_once": False,
+    }
+    output = io.BytesIO()
+    status = None
+
+    def write(chunk):
+        if status is None or not isinstance(chunk, bytes) or output.tell() + len(chunk) > 4 * MiB:
+            raise ValueError("response size or type")
+        output.write(chunk)
+
+    def start_response(line, _headers, exc_info=None):
+        nonlocal status
+        if exc_info and output.tell():
+            raise exc_info[1].with_traceback(exc_info[2])
+        if status is not None and not exc_info:
+            raise ValueError("duplicate response")
+        status = int(line.split(" ", 1)[0])
+        return write
+
+    try:
+        response = application(environ, start_response)
+        try:
+            for chunk in response:
+                write(chunk)
+        finally:
+            if hasattr(response, "close"):
+                response.close()
+        if not status or not 200 <= status <= 599:
+            raise ValueError("response status")
+        send(type="reply", id=message["id"], status=status, body=output.getvalue().decode("utf-8"))
+    except Exception as error:
+        send(type="failure", id=message["id"], error=type(error).__name__)
+
+
 def start():
     isolate()
     if sys.argv[1:] == ["--check"]:
@@ -235,18 +285,46 @@ def start():
         return
     bundle = json.loads(sys.stdin.buffer.readline(16 * MiB))
     folder = Path.cwd() / "modules"
+    module, mode = bundle["module"], bundle["mode"]
+    rail = bundle.get("rail") is True
+    parts = module.split(".")
+    if (not 1 <= len(parts) <= 9 or not all(s.isascii() and s.isidentifier() and len(s) <= 63 for s in parts)
+            or parts[-1] == "__init__" or (rail and (parts[-1] != "runtime" or mode != "http"))
+            or mode not in {"http", "wsgi"}):
+        raise ValueError("invalid application entry")
     unpack(bundle["app"], folder)
-    unpack(bundle["requirements"], folder)
+    target = folder.joinpath(*parts)
+    if not any(target.with_suffix(ext).is_file() for ext in (".py", ".pyc")):
+        raise ValueError("missing application entry")
+    if bundle["requirements"]:
+        unpack(bundle["requirements"], folder)
     del bundle
     sys.path.append(str(folder))
     # Ordinary print calls from the app must not corrupt the pipe protocol.
     sys.stdout = sys.stderr
     http.server.ThreadingHTTPServer = PipeServer
-    urllib.request.HTTPSHandler = HostHTTPSHandler
-    from ticket_plan_mobile import runtime
-    if hasattr(runtime, "_community_data"):
-        compact_timetable_json()
-    runtime.start(str(Path.cwd() / "files"))
+    http.server.HTTPServer = PipeServer
+    if rail:
+        urllib.request.HTTPSHandler = HostHTTPSHandler
+    runtime = importlib.import_module(module)
+    if not Path(runtime.__file__).is_relative_to(folder):
+        raise ValueError("invalid module origin")
+    application = None
+    if mode == "wsgi":
+        application = getattr(runtime, "application", None) or getattr(runtime, "app", None)
+        if not callable(application):
+            raise ValueError("missing WSGI application")
+    elif rail:
+        PipeServer.rail_runtime = runtime
+        if hasattr(runtime, "_community_data"):
+            compact_timetable_json()
+        runtime.start(str(Path.cwd() / "files"))
+    else:
+        start_app = runtime.start
+        args = (str(Path.cwd() / "files"),) if start_app.__code__.co_argcount else ()
+        threading.Thread(target=start_app, args=args, daemon=True).start()
+        if not PipeServer.ready.wait(timeout=8):
+            raise RuntimeError("no local HTTP server")
     send(type="ready")
     while line := sys.stdin.buffer.readline(6 * MiB):
         message = json.loads(line)
@@ -255,7 +333,10 @@ def start():
             if reply is not None:
                 reply.put_nowait(message)
         elif message["type"] == "request":
-            incoming.put_nowait(message)
+            if application is not None:
+                handle_wsgi(application, message)
+            else:
+                incoming.put_nowait(message)
 
 
 if __name__ == "__main__":

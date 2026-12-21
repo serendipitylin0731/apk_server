@@ -32,10 +32,10 @@ test('custom editor starts scripts on load and APK changes, preserves orientatio
   await fs.writeFile(native.fsPath, zip({ 'AndroidManifest.xml': manifest('Native'), 'lib/arm64-v8a/libsample.so': 'fixture' }));
   const rail = file(path.join(root, 'rail.apk'));
   await fs.writeFile(rail.fsPath, zip({
-    'AndroidManifest.xml': manifest('Rail').replace('example.local', 'com.ticketplan.rail'),
+    'AndroidManifest.xml': manifest('Rail').replace('example.local', 'org.demo.regional'),
     'assets/chaquopy/app.imy': zip({
       'demo/web/index.html': '<main>Station picker</main><script src="/app.js" defer></script>',
-      'demo/web/app.js': 'fetch("/api/live/catalog");',
+      'demo/web/app.js': 'fetch("/api/live/catalog"); const routes = ["/api/live/jobs","/api/live/estimate","X-Ticket-Plan"];',
       'demo/web/help.html': '<main>Rail help</main>'
     })
   }));

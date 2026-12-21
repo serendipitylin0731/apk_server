@@ -11,13 +11,16 @@ import { readDex, type CanvasDex } from '../src/canvas-dex';
 import { compileCanvas } from '../src/canvas-compiler';
 import { openLocalApk } from '../src/local-apk';
 import java = require('../src/canvas-java');
+import database = require('../src/canvas-database');
+import storage = require('../src/canvas-storage');
 import streams = require('../src/canvas-io');
+import network = require('../src/canvas-network');
 import { apk, zip } from './helpers';
 
 // Construct a small DEX reader fixture with empty callbacks. There is no
 // application bytecode, private APK, artwork or Android tooling in this test.
 const descriptors = ['V', 'Z', 'I', 'Landroid/app/Activity;', 'Landroid/view/View;',
-  'Lcom/cloudmeadow/game/MainActivity;', 'Lcom/cloudmeadow/game/MeadowView;',
+  'Lorg/example/story/MainActivity;', 'Lorg/example/story/Stage;',
   'Landroid/os/Bundle;', 'Landroid/graphics/Canvas;', 'Landroid/view/MotionEvent;',
   'Landroid/view/accessibility/AccessibilityNodeProvider;'];
 const names = ['<init>', 'onCreate', 'onResume', 'onPause', 'onBackPressed',
@@ -55,7 +58,9 @@ function fixtureDex(): Buffer {
     w(method(i) + 4, i + descriptors.length);
     align(); offsets.push(pos);
     const inputs = signature >= 1 && signature <= 3 ? 2 : 1;
-    h(pos, inputs); h(pos + 2, inputs); w(pos + 12, 1); h(pos + 16, 14); pos += 18;
+    const code = i === 1 ? [0x1a, strings.indexOf(fixtureText), 0x1c, 6, 14] : [14];
+    h(pos, inputs); h(pos + 2, inputs); w(pos + 12, code.length);
+    code.forEach((word, j) => h(pos + 16 + 2 * j, word)); pos += 16 + 2 * code.length;
   }
   for (let i = 0; i < 2; i++) {
     w(cls(i), 5 + i); w(cls(i) + 8, 3 + i); w(cls(i) + 24, pos);
@@ -71,10 +76,10 @@ function fixtureDex(): Buffer {
 }
 
 const assets = {
-  'assets/art/themes.tsv': 't', 'assets/art/skins.tsv': 's', 'assets/art/tile-digests.txt': 'd',
-  'assets/art/blackMask.png': 'm', 'assets/art/block_bg.png': 'b'
+  'assets/sample.tsv': 's', 'assets/names.json': '{}', 'assets/test.txt': 'd',
+  'assets/a.png': 'm', 'res/raw/effect.wav': 'b'
 };
-const manifest = `<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.cloudmeadow.game">
+const manifest = `<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.story">
 <application android:label="Test"><activity android:name=".MainActivity"><intent-filter>
 <action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/>
 </intent-filter></activity></application></manifest>`;
@@ -130,7 +135,7 @@ test('Canvas entry uses a bounded class profile and keeps all DEX strings out of
   assert.ok(document.page.includes('\\u003c/script\\u003e'));
   assert.equal(local.render(local.initial, '"><script>').state.kind, 'info');
   for (const [name, text, dex] of [['missing', manifest, Buffer.from('dex')],
-    ['other', manifest.replace('com.cloudmeadow.game', 'other.app'), fixtureDex()]] as const) {
+    ['other', manifest.replace('org.example.story', 'other.app'), fixtureDex()]] as const) {
     const file = await source(name + '.apk', zip({ ...assets, 'AndroidManifest.xml': text, 'classes.dex': dex }));
     const app = await openLocalApk(file.localPath, name, () => {});
     const unavailable = app.render(app.initial, 'nonce');
@@ -143,7 +148,7 @@ test('Canvas entry uses a bounded class profile and keeps all DEX strings out of
 test('DEX rejects oversized tables, broken offsets, invalid code and branches before rendering', () => {
   const bytes = fixtureDex();
   assert.throws(() => readDex(bytes.subarray(0, 111)), /DEX/);
-  for (const [offset, value] of [[32, 2], [40, 1234], [56, 6001], [60, 0xffffffff], [96, 401]]) {
+  for (const [offset, value] of [[32, 2], [40, 1234], [56, 300001], [60, 0xffffffff], [96, 36001]]) {
     const copy = Buffer.from(bytes);
     copy.writeUInt32LE(value, offset);
     assert.throws(() => readDex(copy), /DEX/);
@@ -185,8 +190,8 @@ test('Canvas bridge only reads referenced assets, flushes saves on close, and ev
   const read = (value: unknown[]) => port.request({ action: 'read', value });
   assert.equal((await read(['classes.dex'])).status, 403);
   assert.equal((await read(['../index.json'])).status, 403);
-  assert.equal((await read(new Array(25).fill('assets/art/skins.tsv'))).status, 400);
-  assert.deepEqual(JSON.parse((await read(['assets/art/skins.tsv'])).body), ['cw==']);
+  assert.equal((await read(new Array(25).fill('assets/sample.tsv'))).status, 400);
+  assert.deepEqual(JSON.parse((await read(['assets/sample.tsv'])).body), ['cw==']);
   assert.equal((await port.request({ action: 'save', value: [['../elsewhere', 'aw==']] })).status, 400);
   assert.equal((await port.request({ action: 'images', value: [{}] })).status, 400);
   const prefs = [['current', 'YWJj'], ['previous', 'ZA==']];
@@ -196,7 +201,7 @@ test('Canvas bridge only reads referenced assets, flushes saves on close, and ev
   await port.close();
   assert.equal((await a).status, 200);
   assert.equal((await b).status, 200);
-  assert.equal((await read(['assets/art/skins.tsv'])).status, 429);
+  assert.equal((await read(['assets/sample.tsv'])).status, 429);
   await cache.get(input, () => {}, undefined, true);
   const reopened = bridge();
   assert.deepEqual(JSON.parse((await reopened.request({ action: 'restore' })).body), { prefs, images });
@@ -214,6 +219,62 @@ test('Canvas bridge only reads referenced assets, flushes saves on close, and ev
 });
 
 type Adapter = (self: object | null, name: string, args: unknown[], method: object, cls: string) => unknown;
+test('only explicit file selections grant readable content handles, and lookalike URI strings grant no access', async t => {
+  const api = new Map<string, Adapter>();
+  const picker = { files: [new File(['hello'], 'name.txt')], click() {}, onchange() {}, oncancel() {} };
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { getElementById: () => picker } });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'document'); });
+  let result: { files: { text: string }[] } | undefined;
+  let status: number | undefined;
+  const env = {
+    api(names: string, fn: Adapter) { for (const name of names.split(' ')) api.set(name, fn); },
+    error: (type: string) => new Error(type), allocate() {}, input: (bytes: Uint8Array) => Buffer.from(bytes).toString(),
+    enqueue: (work: () => void) => work(),
+    call(_owner: unknown, name: string, code: number, accepted: number, data: typeof result) {
+      assert.equal(name, 'onActivityResult'); assert.equal(code, 7);
+      result = data; status = accepted;
+    }
+  };
+  storage(env);
+  (env as typeof env & { pick(owner: unknown, code: number): void }).pick({}, 7);
+  picker.onchange();
+  assert.equal(status, -1);
+  const handle = result!.files[0];
+  assert.match(handle.text, /^content:\/\//);
+  assert.ok(!('arrayBuffer' in handle));
+  const read = (input: object) => api.get('ContentResolver')!({}, 'openInputStream', [input], {}, 'ContentResolver');
+  assert.deepEqual(await read(handle), { stream: 'hello' });
+  assert.throws(() => read({ text: handle.text }), /IOException/);
+  picker.oncancel();
+  assert.equal(status, 0);
+});
+
+test('JSON keeps null, strings, false and zero separate and URL connections reject non-network addresses', async t => {
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'window'); });
+  const api = new Map<string, Adapter>();
+  const env = {
+    data: { internet: false }, jsonNull: undefined,
+    api(names: string, fn: Adapter) { for (const name of names.split(' ')) api.set(name, fn); },
+    error: (type: string) => new Error(type), bounded() {}, allocate() {}, unsupported: assert.fail
+  };
+  network(env);
+  const obj = {}, addr = {};
+  const invoke = (name: string, args: unknown[], kind = 'Ljava/lang/Object;') =>
+    api.get('JSONObject')!(obj, name, args, { args: [kind] }, 'JSONObject');
+  invoke('<init>', []);
+  invoke('put', ['label', 'NULL']); invoke('put', ['empty', env.jsonNull]);
+  invoke('put', ['active', 0], 'Z'); invoke('put', ['count', 0], 'I');
+  assert.equal(invoke('get', ['empty']), env.jsonNull);
+  assert.deepEqual(JSON.parse(invoke('toString', []) as string), { label: 'NULL', empty: null, active: false, count: 0 });
+  const url = (name: string, ...args: unknown[]) => api.get('URL')!(addr, name, args, {}, 'URL');
+  for (const text of ['file:///tmp/demo', 'data:text/html,hello', 'https://name@example.invalid']) {
+    assert.throws(() => url('<init>', text), /MalformedURLException/);
+  }
+  url('<init>', 'https://example.invalid');
+  await assert.rejects(url('openStream') as Promise<unknown>, /SecurityException/);
+});
+
 function adapters() {
   const map = new Map<string, Adapter>();
   const env = {
@@ -255,4 +316,77 @@ test('Java data streams preserve signed values, big endian order, Base64 and CRC
   call('CRC32', checksum, '<init>');
   call('CRC32', checksum, 'update', Buffer.from('123456789'));
   assert.equal(call('CRC32', checksum, 'getValue'), 0xcbf43926n);
+});
+
+function localData(seed: { prefs: unknown[]; images: unknown[] } = { prefs: [], images: [] }) {
+  const map = new Map<string, Adapter>();
+  const env = {
+    api(names: string, fn: Adapter) { for (const name of names.split(' ')) map.set(name, fn); },
+    request: async (action: string, value: unknown[]) => {
+      if (action === 'restore') return seed;
+      seed[action === 'save' ? 'prefs' : 'images'] = structuredClone(value);
+      return true;
+    },
+    error: (type: string) => new Error(type), bounded: (n: number, max: number) => { assert.ok(n >= 0 && n <= max); return n; },
+    allocate() {}, tick() {}, maybe() {}, unsupported: assert.fail
+  };
+  streams(env); storage(env); database(env);
+  const invoke = (cls: string) => (self: object | null, name: string, ...args: unknown[]) =>
+    map.get(cls)!(self, name, args, { args: [] }, cls);
+  return { seed, runtime: env as typeof env & { restore(): Promise<void>; saveTables(): Promise<void> },
+    db: invoke('SQLiteDatabase'), prefs: invoke('SharedPreferences'), cursor: invoke('Cursor') };
+}
+
+test('preferences preserve namespaces, primitive types, removals and the full signed long range across reload', async () => {
+  const first = localData();
+  const a = { namespace: 'settings' }, b = { namespace: 'search' };
+  for (const [obj, n] of [[a, 11], [b, 42]] as const) {
+    const edit = first.prefs(obj, 'edit') as object;
+    first.prefs(edit, 'putInt', 'value', n);
+    first.prefs(edit, 'putString', 'nickname', '草莓');
+    first.prefs(edit, 'putLong', 'timestamp', -9223372036854775808n);
+    first.prefs(edit, 'putBoolean', 'enabled', 0);
+    first.prefs(edit, 'putStringSet', 'order', { set: new Set(['green', 'blue']) });
+    first.prefs(edit, 'apply');
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  const second = localData(first.seed);
+  await second.runtime.restore();
+  const read = second.prefs;
+  assert.equal(read(a, 'getInt', 'value', 0), 11);
+  assert.equal(read(b, 'getInt', 'value', 0), 42);
+  assert.equal(read(b, 'getLong', 'timestamp', 0n), -9223372036854775808n);
+  assert.equal(read(a, 'getBoolean', 'enabled', 1), false);
+  assert.deepEqual(read(a, 'getStringSet', 'order', 0), { set: new Set(['green', 'blue']) });
+  const edit = read(b, 'edit') as object;
+  read(edit, 'remove', 'nickname'); read(edit, 'commit');
+  assert.equal(read(b, 'contains', 'nickname'), false);
+  assert.equal(read(a, 'getString', 'nickname'), '草莓');
+  assert.throws(() => read(a, 'getInt', 'nickname'), /ClassCastException/);
+});
+
+test('SQL subset uses declared schema, bind arguments and rollback and restores blobs without a native database', async () => {
+  const first = localData(), { db } = first;
+  const handle = db(null, 'openOrCreateDatabase', 'library') as object;
+  db(handle, 'execSQL', 'CREATE TABLE IF NOT EXISTS books (_id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE, cover BLOB)');
+  const values = (title: string) => ({ values: new Map<string, unknown>([['title', title], ['cover', new Uint8Array([1, 255, 0])]]) });
+  assert.equal(db(handle, 'insert', 'books', 0, values('North')), 1n);
+  assert.equal(db(handle, 'insertWithOnConflict', 'books', 0, values('North'), 4), -1n);
+  assert.equal(db(handle, 'insert', 'books', 0, values('West')), 2n);
+  db(handle, 'beginTransaction');
+  assert.equal(db(handle, 'delete', 'books', '_id=?', ['1']), 1);
+  db(handle, 'endTransaction');
+  db(handle, 'update', 'books', values('East'), 'title = ?', ['West']);
+  await first.runtime.saveTables();
+  const next = localData(first.seed);
+  await next.runtime.restore();
+  const restored = next.db(null, 'openOrCreateDatabase', 'library') as object;
+  const rows = next.db(restored, 'rawQuery', 'select title, cover FROM books WHERE _id >= ? ORDER BY _id DESC LIMIT 3', ['1']) as object;
+  assert.equal(next.cursor(rows, 'getCount'), 2);
+  assert.equal(next.cursor(rows, 'moveToFirst'), true);
+  assert.equal(next.cursor(rows, 'getString', 0), 'East');
+  assert.deepEqual(next.cursor(rows, 'getBlob', 1), new Uint8Array([1, 255, 0]));
+  assert.equal(next.cursor(rows, 'moveToNext'), true);
+  assert.equal(next.cursor(rows, 'getString', 0), 'North');
+  assert.throws(() => next.db(restored, 'execSQL', 'ATTACH DATABASE ? AS other', ['outside']), /SQLiteException/);
 });

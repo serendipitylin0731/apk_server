@@ -2,24 +2,24 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { PythonBundle, RailRequest, RailReply } from './rail-bridge';
+import type { PythonBundle, ApiRequest, ApiReply } from './apk-service';
 import type { RailDownload } from './rail-network';
 import { ServiceError } from './types';
 
 type Download = (url: string, headers: unknown, signal: AbortSignal) => Promise<RailDownload>;
-interface Pending { resolve: (reply: RailReply) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
+interface Pending { resolve: (reply: ApiReply) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
 const mib = 1024 ** 2;
-const stopped = '行程服务已停止，请重新加载预览。';
+const stopped = '包内 Python 服务已停止，请重新加载预览。';
 const windows = process.platform === 'win32';
 const isolation = windows
   ? '无法启用 Windows 受限令牌或作业对象。请在本地 NTFS 工作区中加载预览。'
-  : '无法启用行程服务隔离。请使用支持 Landlock ABI 3 和 seccomp 的 Linux x64 系统。';
+  : '无法启用包内 Python 服务隔离。请使用支持 Landlock ABI 3 和 seccomp 的 Linux x64 系统。';
 
 export function checkServiceMemory(meminfo: string | number): void {
   const available = typeof meminfo === 'number' ? meminfo
     : Number(/^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)?.[1]) * 1024;
   if (!Number.isSafeInteger(available) || available < 512 * mib) {
-    throw new ServiceError('当前可用内存不足 512 MiB 或无法确认余量，已暂停启动行程服务。请释放内存后重新加载。');
+    throw new ServiceError('当前可用内存不足 512 MiB 或无法确认余量，已暂停启动包内 Python 服务。请释放内存后重新加载。');
   }
 }
 
@@ -34,7 +34,7 @@ async function scratchParent(workspace: string): Promise<string> {
     return parent;
   }
   const tmp = await fs.realpath(os.tmpdir());
-  if (/^\/mnt\/[a-z](?:\/|$)/i.test(tmp)) { throw new ServiceError('行程服务需要 Linux 本地临时目录。'); }
+  if (/^\/mnt\/[a-z](?:\/|$)/i.test(tmp)) { throw new ServiceError('包内 Python 服务需要 Linux 本地临时目录。'); }
   return tmp;
 }
 
@@ -65,7 +65,7 @@ export class PythonService {
   private closed = Promise.resolve();
   private failure?: Error;
 
-  constructor(runtime: string, workspace: string, bundle: PythonBundle, private readonly download: Download) {
+  constructor(runtime: string, workspace: string, bundle: PythonBundle, private readonly download?: Download) {
     this.started = this.start(runtime, workspace, bundle);
   }
 
@@ -95,8 +95,9 @@ export class PythonService {
         const failed = () => this.stop('内置 Python 启动失败，请检查插件安装和文件执行权限。');
         child.once('error', failed);
         child.stdin!.on('error', failed);
-        void this.consume(child.stdout!).catch(() => this.stop('行程服务返回了无效数据。'));
-        await this.send(0, { app: bundle.app.toString('base64'), requirements: bundle.requirements.toString('base64') },
+        void this.consume(child.stdout!).catch(() => this.stop('包内 Python 服务返回了无效数据。'));
+        await this.send(0, { module: bundle.module, mode: bundle.mode, rail: !!this.download,
+          app: bundle.app.toString('base64'), requirements: bundle.requirements.toString('base64') },
           bundle.timetable ? 30_000 : 15_000);
       } finally { await guard?.close(); }
     } catch (error) {
@@ -107,17 +108,17 @@ export class PythonService {
     }
   }
 
-  async request(request: RailRequest): Promise<RailReply> {
+  async request(request: ApiRequest): Promise<ApiReply> {
     await this.started;
     if (this.failure) { throw this.failure; }
-    if (this.pending.size >= 8) { throw new ServiceError('行程服务请求过多，请稍后再试。'); }
+    if (this.pending.size >= 8) { throw new ServiceError('包内 Python 服务请求过多，请稍后再试。'); }
     const id = ++this.serial;
-    return this.send(id, { ...request, type: 'request', id }, request.path === '/api/live/sync' ? 600_000 : 60_000);
+    return this.send(id, { ...request, type: 'request', id }, this.download && request.path === '/api/live/sync' ? 600_000 : 60_000);
   }
 
-  private send(id: number, message: object, timeout: number): Promise<RailReply> {
+  private send(id: number, message: object, timeout: number): Promise<ApiReply> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.stop('行程服务响应超时，请重新加载预览。'), timeout);
+      const timer = setTimeout(() => this.stop('包内 Python 服务响应超时，请重新加载预览。'), timeout);
       this.pending.set(id, { resolve, reject, timer });
       this.write(message);
     });
@@ -128,7 +129,7 @@ export class PythonService {
     const stream = this.child!.stdin!;
     const line = JSON.stringify(message) + '\n';
     if (!stream.writable || stream.writableLength + Buffer.byteLength(line) > 16 * mib) {
-      this.stop('行程服务未能及时处理请求，请重新加载预览。');
+      this.stop('包内 Python 服务未能及时处理请求，请重新加载预览。');
       return;
     }
     stream.write(line);
@@ -159,13 +160,13 @@ export class PythonService {
     if (data.type === 'fatal') {
       const reason = typeof data.error === 'string' ? data.error : '';
       this.stop(reason.startsWith('isolation') ? isolation : reason === 'incompatible bytecode'
-        ? '安装包的 Python 字节码与内置运行环境不兼容。' : 'APK 内的行程服务启动失败，请检查安装包及依赖。');
+        ? '安装包的 Python 字节码与内置运行环境不兼容。' : '包内 Python 服务启动失败，请检查安装包及依赖。');
       return;
     }
     const id = data.type === 'ready' ? 0 : data.id;
     if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0) { throw new Error('invalid id'); }
     if (data.type === 'get') {
-      if (typeof data.url !== 'string' || data.url.length > 2048 || this.downloads >= 2 ||
+      if (!this.download || typeof data.url !== 'string' || data.url.length > 2048 || this.downloads >= 2 ||
           !data.headers || typeof data.headers !== 'object' || Object.keys(data.headers).length > 32) { throw new Error('invalid GET'); }
       void this.get(id, data.url, data.headers);
       return;
@@ -173,7 +174,7 @@ export class PythonService {
     const call = this.pending.get(id);
     if (!call) { throw new Error('unexpected response'); }
     if (data.type === 'ready') { call.resolve({ status: 200, body: '' }); }
-    else if (data.type === 'failure' && id > 0) { call.reject(new ServiceError('APK 处理行程请求时发生错误。')); }
+    else if (data.type === 'failure' && id > 0) { call.reject(new ServiceError('APK 处理应用请求时发生错误。')); }
     else if (data.type === 'reply' && id > 0 && typeof data.body === 'string' && typeof data.status === 'number' &&
       Number.isInteger(data.status) && data.status >= 200 && data.status <= 599) {
       call.resolve({ status: data.status, body: data.body });
@@ -186,7 +187,7 @@ export class PythonService {
     this.downloads++;
     const message = { type: 'download', id };
     try {
-      const response = await this.download(url, headers, this.controller.signal);
+      const response = await this.download!(url, headers, this.controller.signal);
       this.write({ ...message, ...response, body: response.body.toString('base64') });
     } catch {
       this.write({ ...message, error: '宿主机无法访问铁路数据源，请检查网络或代理。' });

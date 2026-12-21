@@ -1,10 +1,15 @@
 // This function and the API adapters are serialized into the sandboxed
 // document. Neither the browser code nor an APK method runs in the host.
-module.exports = function launchCanvas(data, link, install) {
+module.exports = function launchCanvas(data, link, install, activityType) {
   'use strict';
   const { types, parents, methods, fields, strings: str, traps } = data;
   const simple = t => t[0] === '[' ? 'Array' : t.slice(t.lastIndexOf('/') + 1, -1);
   const classes = types.map(simple);
+  const roots = types.map((_, i) => {
+    while (parents[i] >= 0) i = parents[i];
+    return i;
+  });
+  const base = roots.map(i => classes[i]);
   const libraries = new Map(), statics = new Map(), initialized = new Set();
   const table = types.map(() => new Map());
   const signatures = methods.map(m => m.name + '(' + m.args.join('') + ')' + m.result);
@@ -51,10 +56,10 @@ module.exports = function launchCanvas(data, link, install) {
   }
   const clazz = t => ({ typeIndex: t });
   const protocol = (o, t) => {
-    for (let i = o?.t; i >= 0; i = parents[i]) if (i === t) return true;
+    for (let i = o?.t; i >= 0; i = parents[i]) if (i === t || data.interfaces?.[i]?.includes(t)) return true;
     return false;
   };
-  const isA = (o, t) => o !== 0 && (protocol(o, t) || classes[t] === 'Object' ||
+  const isA = (o, t) => o !== 0 && (protocol(o, t) || classes[t] === 'Object' || env.viewType?.(o, classes[t]) ||
     typeof o === 'string' && ['String', 'CharSequence'].includes(classes[t]) ||
     classes[t] === 'Array' && (Array.isArray(o) || ArrayBuffer.isView(o)));
   function checkCast(o, t) {
@@ -109,11 +114,17 @@ module.exports = function launchCanvas(data, link, install) {
     init(field.owner);
     if (statics.has(i)) return statics.get(i);
     if (parents[field.owner] !== -1) return defaultValue(field);
+    if (field.name === 'NULL' && types[field.owner] === 'Lorg/json/JSONObject;') return env.jsonNull;
     if (field.name === 'SDK_INT') return 35;
+    if (field.name === 'VERSION' && classes[field.owner] === 'Build') return '15';
+    if (field.name === 'INSTANCE' && classes[field.owner] === 'Unit') return {};
+    if (field.name === 'TRUE' || field.name === 'FALSE') return { integer: Number(field.name === 'TRUE') };
     return field.name;
   }
   function store(i, v) { init(fields[i].owner); statics.set(i, v); }
   const exposed = new Set(['ascent', 'descent', 'left', 'right', 'bottom', 'top', 'density',
+    'width', 'height', 'weight', 'name', 'activityInfo', 'applicationInfo', 'packageName', 'itemView', 'topMargin', 'bottomMargin', 'leftMargin', 'rightMargin', 'gravity',
+    'scaledDensity', 'densityDpi', 'widthPixels', 'heightPixels', 'orientation', 'screenWidthDp', 'screenHeightDp',
     'inJustDecodeBounds', 'inSampleSize', 'outHeight', 'outWidth']);
   function get(o, i) {
     if (!o) throw error('NullPointerException');
@@ -151,22 +162,62 @@ module.exports = function launchCanvas(data, link, install) {
       if (found !== undefined) return found;
     }
   }
-  const native = methods.map(m => {
-    let t = m.owner;
-    while (parents[t] >= 0) t = parents[t];
-    return classes[t];
-  });
+  const closures = new WeakMap();
+  function dynamic(index, args) {
+    const site = data.dynamic[index];
+    if (site.op === 'concat') {
+      let n = 0, k = 0, length = 0;
+      const s = str[site.recipe].replace(/[\u0001\u0002]/g, token => {
+        if (token === '\u0002') {
+          const value = str[site.constants[k++]];
+          bounded(length += value.length); return value;
+        }
+        const type = site.args[n], val = fromBits(type, args[n++]);
+        const text = type === 'C' ? String.fromCharCode(val) : type === 'Z' ? String(!!val) :
+          val === 0 && type.startsWith('L') ? 'null' : String(val?.integer ?? val?.text ?? val);
+        bounded(length += text.length); return text;
+      });
+      allocate(s.length * 2);
+      return s;
+    }
+    if (site.op !== 'lambda') fail('暂不支持此动态调用');
+    allocate(96 + args.length * 8);
+    const closure = { t: site.type, fields: Object.create(null) };
+    const apply = (_, ...values) => {
+      tick();
+      const joined = args.concat(values);
+      if (site.kind === 6) {
+        const o = make(methods[site.target].owner);
+        const result = invoke(site.target, 2, o, ...joined);
+        return result instanceof Promise ? result.then(() => o) : o;
+      }
+      return invoke(site.target, site.kind === 4 ? 3 : site.kind === 7 ? 2 : site.kind === 8 ? 4 : 0, ...joined);
+    };
+    closures.set(closure, { site, apply });
+    return closure;
+  }
+  function lambda(o, name, count) {
+    const entry = closures.get(o);
+    if (entry?.site.name === name && entry.site.arity === count) return entry.apply;
+  }
+  const native = methods.map(m => base[m.owner]);
   function invoke(id, mode, ...values) {
     const method = methods[id], isStatic = mode === 3;
     if (isStatic) init(method.owner);
     if ((mode === 0 || mode === 4) && values[0]?.t !== undefined) {
+      const fn = lambda(values[0], method.name, values.length - 1);
+      if (fn) return fn(...values);
       const found = find(values[0].t, signatures[id]);
       if (found !== undefined) return code[found](...values);
     }
     if (code[id]) return code[id](...values);
+    if (mode === 1 && parents[method.owner] >= 0) {
+      const inherited = find(method.owner, signatures[id]);
+      if (inherited !== undefined) return code[inherited](...values);
+    }
     const self = isStatic ? null : values.shift();
     if (self === 0) throw error('NullPointerException', method.name);
-    const owner = native[id], api = libraries.get(owner);
+    const owner = native[id], api = libraries.get(types[roots[method.owner]]) ?? libraries.get(owner);
     if (!api) fail('未适配的接口 ' + owner + '.' + method.name);
     for (let i = 0; i < values.length; i++) values[i] = fromBits(method.args[i], values[i]);
     const result = api(self, method.name, values, method, owner);
@@ -175,23 +226,42 @@ module.exports = function launchCanvas(data, link, install) {
     }
     return toBits(method.result, result);
   }
-  const code = link({ F, Fb, D, Db, str, make, arr, fill, clazz, checkCast, isA, invoke, get, set,
+  const code = link({ F, Fb, D, Db, str, make, arr, fill, clazz, checkCast, isA, dynamic, invoke, get, set,
     load, store, getAt, setAt, lengthOf, cmp, divide, cast, tick, trap, fail });
   for (const key of Object.keys(code)) table[methods[key].owner].set(signatures[key], Number(key));
   for (const [id, value] of data.initial) statics.set(id, 'JD'.includes(fields[id].type) ? BigInt(value) : value);
-  function call(o, name, ...args) {
+  function callback(o, name, count) {
+    const fn = lambda(o, name, count);
+    if (fn) return fn;
     for (let t = o?.t; t >= 0; t = parents[t]) {
       for (const id of table[t].values()) {
         const m = methods[id];
-        if (!m.static && m.name === name && m.args.length === args.length) return code[id](o, ...args);
+        if (!m.static && m.name === name && m.args.length === count) return code[id];
       }
     }
+  }
+  function call(o, name, ...args) {
+    const fn = callback(o, name, args.length);
+    if (fn) return fn(o, ...args);
     fail('找不到回调 ' + name);
   }
   const env = {
-    data, classes, float: F, make, get, set, load, call, error, fail, bounded, allocate, tick, reset,
+    has(o, name, count) { return !!callback(o, name, count); },
+    maybe(o, name, ...args) { return callback(o, name, args.length)?.(o, ...args); },
+    extend(names, fn) {
+      for (const type of names.split(' ')) {
+        const next = libraries.get(type);
+        libraries.set(type, (o, name, args, m) => fn(o, name, args, m, type,
+          () => next ? next(o, name, args, m, type) : env.unsupported(type, name)));
+      }
+    },
+    base, floatBits: Fb, doubleBits: Db, double: D,
+    data, activityType, classes, float: F, make, get, set, load, call, error, fail, bounded, allocate, tick, reset,
+    alias(names, type) {
+      for (const name of names.split(' ')) libraries.set(name, (...a) => libraries.get(type)(...a));
+    },
     api(names, fn) { for (const name of names.split(' ')) libraries.set(name, fn); },
-    unsupported(type, name) { fail('未适配的接口 ' + type + '.' + name); }
+    unsupported(type, name) { fail('暂不支持接口 ' + type + '.' + name); }
   };
   reset();
   install.forEach(fn => fn(env));

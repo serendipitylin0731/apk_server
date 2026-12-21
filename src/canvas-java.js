@@ -17,13 +17,106 @@ module.exports = function java(env) {
     }
     return boxed.get(integer);
   };
+  const value = (x, type) => {
+    if (type === 'C') return String.fromCharCode(x);
+    if (type === 'Z') return String(!!x);
+    if (x === 0 && type?.startsWith('L')) return 'null';
+    return string(x);
+  };
+  env.format = (template, values) => {
+    bounded(template.length, 32768);
+    let next = 0, size = template.length;
+    const output = template.replace(/%(?:(\d{1,3})\$)?(0?)(\d{0,3})(?:\.(\d{1,2}))?([sSdDfFxXbBc%n])/g,
+      (_, index, zero, width, precision, spec) => {
+        if (spec === '%') return '%';
+        if (spec === 'n') return '\n';
+        const arg = values[index ? +index - 1 : next++];
+        if (arg === undefined) throw error('MissingFormatArgumentException');
+        const n = arg?.integer ?? arg;
+        const text = spec.toLowerCase();
+        let part = text === 'f' ? Number(n).toFixed(precision == null ? 6 : +precision)
+          : text === 'x' ? Number(n).toString(16) : text === 'b' ? String(!!n) : text === 'c' ? String.fromCharCode(n) : string(arg);
+        if (spec !== text) part = part.toUpperCase();
+        part = part.padStart(+width, zero ? '0' : ' ');
+        bounded(size += part.length);
+        return part;
+      });
+    allocate(size * 2);
+    return output;
+  };
+  const limited = (s, add = 0) => {
+    bounded(s.length + add, 1048576);
+    allocate(2 * (s.length + add));
+    return s;
+  };
+  function replaceLiteral(s, before, after) {
+    if (before.length === 0) throw error('IllegalArgumentException');
+    let size = s.length, start = 0;
+    while ((start = s.indexOf(before, start)) >= 0) {
+      tick();
+      size += after.length - before.length;
+      bounded(size);
+      start += before.length;
+    }
+    allocate(size * 2);
+    return s.replaceAll(before, () => after);
+  }
+  api('Intrinsics Lambda', (o, name, [x, y], m, type) => {
+    if (/^check(?:NotNull|ParameterIsNotNull|ExpressionValueIsNotNull|ReturnedValueIsNotNull|FieldIsNotNull)/.test(name)) {
+      if (x === 0) throw error('NullPointerException', '参数为空');
+      return;
+    }
+    switch (name) {
+      case '<init>': return;
+      case 'areEqual': return x === y || x?.integer !== undefined && x.integer === y?.integer;
+      case 'compare': return x === y ? 0 : x > y ? 1 : -1;
+      case 'stringPlus': return limited(string(x), string(y).length) + string(y);
+      case 'throwUninitializedPropertyAccessException': throw error('UninitializedPropertyAccessException');
+      case 'throwNpe': throw error('NullPointerException');
+      default: unsupported(type, name);
+    }
+  });
+  api('TextUtils StringsKt StringsKt__StringsKt', (o, name, [x, y], m, type) => {
+    switch (name) {
+      case 'isNullOrEmpty':
+      case 'isEmpty': return !x || !string(x).length;
+      case 'isBlank':
+      case 'isNullOrBlank': return !x || !string(x).trim().length;
+      case 'trim': return string(x).trim();
+      case 'equals': return x === y;
+      case 'join': {
+        const parts = y.items || y;
+        bounded(parts.length);
+        let size = 0;
+        for (const part of parts) bounded(size += string(part).length + x.length);
+        allocate(size * 2);
+        return parts.map(string).join(x);
+      }
+      default: unsupported(type, name);
+    }
+  });
+  api('Collator', (o, name, [x, y], m, type) => {
+    if (name === 'getInstance') return { collator: new Intl.Collator() };
+    if (name === 'compare') return o.collator.compare(string(x), string(y));
+    unsupported(type, name);
+  });
+  api('Class', (o, name, a, m, type) => {
+    if (name === 'getSimpleName') return env.classes[o.typeIndex];
+    if (name === 'getName' || name === 'getCanonicalName') return env.data.types[o.typeIndex].slice(1, -1).replaceAll('/', '.');
+    unsupported(type, name);
+  });
   api('Object Objects Runnable Thread Enum', (o, name, a, m, type) => {
     switch (name) {
       case '<init>':
         if (type === 'Enum') { o.text = a[0]; o.ordinal = a[1]; }
+        if (type === 'Thread' && a[0]?.t !== undefined) o.task = a[0];
         return;
       case 'ordinal': return o.ordinal;
-      case 'run': return call(o, 'run');
+      case 'getClass': return { typeIndex: o.t };
+      case 'equals': return o == null ? a[0] === a[1] : o === a[0];
+      case 'name': return o.text;
+      case 'run': return o.task ? call(o.task, 'run') : type === 'Runnable' ? call(o, 'run') : undefined;
+      case 'start': env.enqueue(() => call(o.task ?? o, 'run')); return;
       case 'currentThread': return {};
       case 'isInterrupted': return false;
       case 'requireNonNull':
@@ -43,30 +136,57 @@ module.exports = function java(env) {
       if (name === '<init>') { o.javaType = type; o.message = string(a[0] ?? type); }
       else if (name !== 'addSuppressed') unsupported(type, name);
     });
-  api('String StringBuilder Integer Double Character', (o, name, a, m, type) => {
+  api('String StringBuilder StringBuffer CharSequence Editable Spanned Spannable Integer Double Float Boolean Long Byte Short Number Character', (o, name, a, m, type) => {
     const [x, y] = a;
+    const plain = typeof o === 'string' ? o : o?.text;
     switch (name) {
-      case '<init>': o.text = typeof x === 'string' ? x : ''; return;
+      case '<init>':
+        if (x instanceof Uint8Array) o.text = new TextDecoder().decode(typeof y === 'number' ? x.subarray(y, y + a[2]) : x);
+        else o.text = typeof x === 'string' ? x : '';
+        return;
+      case 'format': return env.format(a.at(-2), a.at(-1));
+      case 'getBytes': return new TextEncoder().encode(plain);
+      case 'concat': return limited(plain, x.length) + x;
+      case 'setLength':
+        bounded(x);
+        o.text = plain.slice(0, x).padEnd(x, '\0'); return;
+      case 'clear': o.text = ''; return;
+      case 'delete': o.text = plain.slice(0, x) + plain.slice(y); return o;
+      case 'insert': o.text = limited(plain, string(y).length).slice(0, x) + string(y) + plain.slice(x); return o;
       case 'append': {
-        const text = m.args[0] === 'C' ? String.fromCharCode(x) : string(x);
+        const text = value(x, m.args[0]);
         bounded(o.text.length + text.length, 1048576);
         allocate(text.length * 2);
         o.text += text; return o;
       }
-      case 'intValue': return o.integer;
-      case 'valueOf': return type === 'Integer' ? box(x) : String(x);
-      case 'toString': return string(o ?? x);
+      case 'intValue':
+      case 'shortValue':
+      case 'byteValue': return Number(o.integer) | 0;
+      case 'doubleValue':
+      case 'floatValue': return Number(o.integer);
+      case 'longValue': return BigInt(o.integer);
+      case 'booleanValue': return !!o.integer;
+      case 'valueOf': return type === 'String' ? value(x, m.args[0]) : box(type === 'Boolean' ? !!x : x);
+      case 'toString': return o == null ? value(x, m.args[0]) : string(o);
       case 'compare': return x < y ? -1 : x > y ? 1 : 0;
-      case 'equals': return o === x;
-      case 'hashCode': return hash(o);
-      case 'length': return o.length;
-      case 'isEmpty': return !o.length;
-      case 'charAt': return o.charCodeAt(x);
+      case 'equals': return o === x || plain != null && plain === (x?.text ?? x) || o?.integer != null && o.integer === x?.integer;
+      case 'equalsIgnoreCase': return plain.toLowerCase() === string(x).toLowerCase();
+      case 'hashCode': return hash(string(o));
+      case 'length': return plain.length;
+      case 'isEmpty': return !plain.length;
+      case 'charAt': return plain.charCodeAt(x);
       case 'codePointCount': return [...o.slice(x, y)].length;
       case 'offsetByCodePoints': return x + [...o.slice(x)].slice(0, y).join('').length;
-      case 'contains': return o.includes(x);
-      case 'lastIndexOf': return o.lastIndexOf(String.fromCharCode(x));
-      case 'replace': return o.replaceAll(String.fromCharCode(x), String.fromCharCode(y));
+      case 'contains': return plain.includes(string(x));
+      case 'indexOf': return plain.indexOf(typeof x === 'number' ? String.fromCharCode(x) : string(x), y);
+      case 'lastIndexOf': return plain.lastIndexOf(typeof x === 'number' ? String.fromCharCode(x) : string(x), y);
+      case 'replace':
+        if (a.length === 3) {
+          const insert = string(a[2]);
+          bounded(plain.length + insert.length);
+          o.text = plain.slice(0, x) + insert + plain.slice(y); return o;
+        }
+        return replaceLiteral(plain, value(x, m.args[0]), value(y, m.args[1]));
       case 'replaceFirst':
         if (x === '\\.[^.]+$' && !y) return o.replace(/\.[^.]+$/, '');
         break;
@@ -75,15 +195,34 @@ module.exports = function java(env) {
         break;
       case 'matches':
         if (x === '[0-9]+') return /^[0-9]+$/.test(o);
-        if (x === '.*\\.(png|jpe?g|webp|gif|bmp|avif)') return /\.(png|jpe?g|webp|gif|bmp|avif)$/.test(o);
+        if (/^\.\*\\\.\([a-zA-Z0-9?|]{1,120}\)$/.test(x)) {
+          const ext = plain.slice(plain.lastIndexOf('.') + 1);
+          return plain.includes('.') && x.slice(5, -1).split('|').some(part =>
+            ext === part.replaceAll('?', '') || ext === part.replace(/.\?/g, ''));
+        }
         break;
       case 'split':
-        if (x === '\t') return o.split('\t');
+        if (typeof x === 'string' && x.length && !/[.*+?^$\[\]()|{}]/.test(x) && !x.includes('\\')) {
+          const parts = plain.split(x, 65536);
+          if (!y) while (parts.length && !parts.at(-1)) parts.pop();
+          return parts;
+        }
         break;
-      case 'trim': return o.trim();
-      case 'toLowerCase': return o.toLowerCase();
-      case 'startsWith': return o.startsWith(x);
-      case 'substring': return o.substring(x, y);
+      case 'trim': return plain.trim();
+      case 'toLowerCase': return plain.toLowerCase();
+      case 'toUpperCase': return plain.toUpperCase();
+      case 'endsWith': return plain.endsWith(x);
+      case 'startsWith': return plain.startsWith(x, y);
+      case 'subSequence':
+      case 'substring': return plain.substring(x, y);
+      case 'parseBoolean': return String(x).toLowerCase() === 'true';
+      case 'parseLong':
+        if (!/^[+-]?\d{1,19}$/.test(x)) throw error('NumberFormatException');
+        return BigInt(x);
+      case 'parseFloat':
+      case 'parseDouble':
+        if (!String(x).trim() || Number.isNaN(Number(x))) throw error('NumberFormatException');
+        return Number(x);
       case 'forDigit': return (x >= 0 && x < y && y <= 36 ? x.toString(y).charCodeAt(0) : 0);
       case 'isDigit': return x >= 48 && x <= 57;
       case 'parseInt':
@@ -92,19 +231,28 @@ module.exports = function java(env) {
     }
     unsupported(type, name);
   });
-  api('Math', (o, name, a) => {
+  api('Math StrictMath', (o, name, a, m) => {
     switch (name) {
-      case 'abs': return Math.abs(a[0]);
+      case 'abs': return typeof a[0] === 'bigint' ? a[0] < 0n ? -a[0] : a[0] : Math.abs(a[0]);
       case 'sin': return Math.sin(a[0]);
       case 'cos': return Math.cos(a[0]);
       case 'atan2': return Math.atan2(a[0], a[1]);
       case 'hypot': return Math.hypot(a[0], a[1]);
-      case 'max': return Math.max(a[0], a[1]);
-      case 'min': return Math.min(a[0], a[1]);
+      case 'max': return a[0] > a[1] ? a[0] : a[1];
+      case 'min': return a[0] < a[1] ? a[0] : a[1];
+      case 'random': return Math.random();
+      case 'ceil': return Math.ceil(a[0]);
+      case 'pow': return Math.pow(a[0], a[1]);
+      case 'log': return Math.log(a[0]);
+      case 'log10': return Math.log10(a[0]);
+      case 'exp': return Math.exp(a[0]);
+      case 'tan': return Math.tan(a[0]);
+      case 'toDegrees': return a[0] * 180 / Math.PI;
+      case 'toRadians': return a[0] * Math.PI / 180;
       case 'sqrt': return Math.sqrt(a[0]);
       case 'signum': return Math.sign(a[0]);
       case 'floor': return Math.floor(a[0]);
-      case 'round': return Math.round(a[0]) | 0;
+      case 'round': return m.result === 'J' ? BigInt(Math.round(a[0]) || 0) : Math.round(a[0]) | 0;
       default: unsupported('Math', name);
     }
   });
@@ -128,7 +276,8 @@ module.exports = function java(env) {
       case '<init>':
         o.seed = ((a[0] ?? BigInt(Math.floor(Math.random() * 2 ** 48))) ^ 0x5deece66dn) & 0xffffffffffffn; return;
       case 'nextBoolean': return bits(o, 1);
-      case 'nextInt': return next(o, a[0]);
+      case 'nextInt': return a.length ? next(o, a[0]) : bits(o, 32) | 0;
+      case 'nextFloat': return bits(o, 24) / 16777216;
       case 'nextLong': return BigInt.asIntN(64, (BigInt(bits(o, 32)) << 32n) + BigInt(bits(o, 32)));
       case 'nextDouble': return (bits(o, 26) * 67108864 + bits(o, 27)) / 9007199254740992;
       default: unsupported('Random', name);
@@ -148,6 +297,8 @@ module.exports = function java(env) {
   api('Array Arrays System', (o, name, a, m, type) => {
     const [x, y, dest, start, length] = a;
     switch (name) {
+      case 'currentTimeMillis': return BigInt(Date.now());
+      case 'nanoTime': return BigInt(Math.floor(performance.now() * 1000000));
       case 'clone': return copy(o);
       case 'asList': return { items: x };
       case 'copyOf': return copy(x, y);
@@ -164,8 +315,13 @@ module.exports = function java(env) {
     }
   });
   api('Collections', (o, name, a) => {
-    const [list, extra] = a, items = list.items;
+    const [list, extra] = a, items = list?.items;
     switch (name) {
+      case 'emptyList': return { items: [] };
+      case 'emptyMap': return { entries: new Map() };
+      case 'emptySet': return { set: new Set() };
+      case 'singletonList': return { items: [list] };
+      case 'reverse': items.reverse(); return;
       case 'unmodifiableList': return list;
       case 'disjoint': {
         const other = new Set(extra.items);
@@ -182,16 +338,20 @@ module.exports = function java(env) {
       default: unsupported('Collections', name);
     }
   });
-  api('ArrayDeque ArrayList List Set HashSet LinkedHashMap Map Map$Entry Iterator', (o, name, a, m, type) => {
+  api('ArrayDeque ArrayList LinkedList Collection List Set HashSet LinkedHashSet HashMap LinkedHashMap Map Map$Entry Iterator Iterable', (o, name, a, m, type) => {
     const [x, y] = a, items = o.items;
     switch (name) {
       case '<init>':
-        if (type === 'LinkedHashMap') o.entries = new Map();
-        else if (type === 'HashSet') o.set = new Set();
+        if (type.endsWith('HashMap')) o.entries = new Map(x?.entries);
+        else if (type.endsWith('HashSet')) o.set = new Set(x?.items || x?.set);
         else o.items = x?.items ? copy(x.items) : [];
         return;
-      case 'isEmpty': return !items.length;
-      case 'size': return items.length;
+      case 'isEmpty': return !(items?.length ?? o.entries?.size ?? o.set.size);
+      case 'size': return items?.length ?? o.entries?.size ?? o.set.size;
+      case 'set': { const old = items[x]; bounded(x, items.length - 1); items[x] = y; return old; }
+      case 'keySet': return { set: new Set(o.entries.keys()) };
+      case 'values': return { items: [...o.entries.values()] };
+      case 'getOrDefault': return o.entries.get(x) ?? y;
       case 'get': return o.entries ? o.entries.get(x) ?? 0 : items[x] ?? 0;
       case 'put': {
         const old = o.entries.get(x);
@@ -219,6 +379,8 @@ module.exports = function java(env) {
         return !!values.length;
       }
       case 'remove':
+        if (o.entries) { const item = o.entries.get(x); o.entries.delete(x); return item; }
+        if (o.set) return o.set.delete(x);
         if (m.args[0] === 'I') return items.splice(x, 1)[0];
         if (!items.includes(x)) return false;
         items.splice(items.indexOf(x), 1); return true;
@@ -228,11 +390,11 @@ module.exports = function java(env) {
       case 'indexOf': return items.indexOf(x);
       case 'subList': {
         if (x < 0 || y > items.length || x > y) throw error('IndexOutOfBoundsException');
-        // subList is a view. Both a match and a transfer to the reserve
-        // clear a range of the original hand, even when it starts at zero.
+        // A Java sublist retains a view of its original range.
         return { parent: items, offset: x, items: items.slice(x, y) };
       }
       case 'clear':
+        if (o.entries || o.set) { (o.entries || o.set).clear(); return; }
         if (o.parent) o.parent.splice(o.offset, items.length);
         items.length = 0; return;
       case 'toArray': return copy(items);

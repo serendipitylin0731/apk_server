@@ -1,29 +1,23 @@
 import * as path from 'node:path';
 import { ApkArchive } from './apk-archive';
-import { parseApkResources, parseApkXml, ApkXmlNode } from './apk-resources';
+import { inspectApk, type Inspection } from './app-inspection';
+import { parseApkResources, parseApkXml } from './apk-resources';
 import { buildApkLayout } from './apk-layout';
 import type { CanvasApp } from './canvas-page';
-import type { RailApplication } from './rail-bridge';
+import type { PythonApp } from './apk-service';
 import { aborted, Progress } from './types';
 
 const mib = 1024 ** 2;
-interface Page { id: string; label: string }
+interface Page { id: string; label: string; deferred?: string; webRoot?: string }
 export interface LocalState {
-  kind: 'web' | 'layout' | 'canvas' | 'info'; title: string; packageName: string; version: string; activity: string;
-  detail: string; pages: Page[]; selected: string;
+  kind: 'web' | 'layout' | 'canvas' | 'activity' | 'info'; title: string; packageName: string; version: string; activity: string;
+  inspection?: Inspection; detail: string; pages: Page[]; selected: string;
 }
-export interface PageDocument { state: LocalState; page: string; rail?: RailApplication; canvas?: CanvasApp }
+export interface PageDocument { state: LocalState; page: string; rail?: PythonApp; api?: PythonApp; canvas?: CanvasApp }
 export interface LocalApk {
   initial: string;
+  activity(name: string, nonce: string, signal?: AbortSignal): Promise<PageDocument>;
   render(id: string, nonce: string): PageDocument;
-}
-
-function launcher(application?: ApkXmlNode): string {
-  const entries = application?.children.filter(node => ['activity', 'activity-alias'].includes(node.name)) ?? [];
-  const entry = entries.find(node => node.children.some(filter => filter.name === 'intent-filter'
-    && filter.children.some(child => child.name === 'action' && child.attributes['android:name'] === 'android.intent.action.MAIN')
-    && filter.children.some(child => child.name === 'category' && child.attributes['android:name'] === 'android.intent.category.LAUNCHER')));
-  return entry?.attributes['android:name'] ?? '';
 }
 
 function webPriority(file: string): number {
@@ -31,24 +25,16 @@ function webPriority(file: string): number {
   return /(?:^|\/)index\.html?$/i.test(file) ? 1 : 2;
 }
 
-async function readRailService(apk: ApkArchive, nested: ApkArchive, app: Buffer, signal?: AbortSignal): Promise<RailApplication> {
-  if (!['linux', 'win32'].includes(process.platform) || process.arch !== 'x64') {
-    return { unavailable: '行程服务需要 Windows x64 或 Linux x64 扩展宿主。' };
-  }
-  if (!nested.size('ticket_plan_mobile/runtime.pyc')) { return { unavailable: '此版本没有可识别的行程服务入口。' }; }
-  try {
-    const build = JSON.parse((await apk.read('assets/chaquopy/build.json', 256 * 1024, signal)).toString('utf8'));
-    if (build?.python_version !== '3.13') { return { unavailable: '此版本的行程服务与内置 Python 3.13 不兼容。' }; }
-    const requirements = await apk.read('assets/chaquopy/requirements-common.imy', 3 * mib, signal);
-    return { app, requirements, timetable: !!nested.size('ticket_plan_mobile/bootstrap/output_gtfs.zip') };
-  } catch {
-    aborted(signal);
-    return { unavailable: '无法读取 APK 中的 Python 依赖或构建信息。' };
-  }
+interface WebSource {
+  files: Map<string, Buffer>;
+  pages: Page[];
+  incomplete: boolean;
+  api?: PythonApp;
+  rail?: PythonApp;
 }
-
-async function readWeb(archive: ApkArchive, nested: boolean, signal?: AbortSignal) {
-  const names = archive.names().filter(name => nested || name.startsWith('assets/'));
+async function readWeb(archive: ApkArchive, nested: boolean, signal: AbortSignal | undefined,
+  exclude: Set<string>, budget: { files: number; bytes: number }): Promise<WebSource> {
+  const names = archive.names().filter(name => (nested || name.startsWith('assets/')) && !exclude.has(name));
   const html = names.filter(name => /\.html?$/i.test(name) && archive.size(name)! <= 256 * 1024)
     .sort((a, b) => webPriority(a) - webPriority(b) || a.length - b.length || a.localeCompare(b));
   const files = new Map<string, Buffer>();
@@ -58,16 +44,17 @@ async function readWeb(archive: ApkArchive, nested: boolean, signal?: AbortSigna
   const root = /^(assets\/(?:www|public))(?:\/|$)/i.exec(html[0])?.[1];
   const folder = root ?? (nested ? path.posix.dirname(html[0]) : 'assets');
   const prefix = folder === '.' ? '' : folder + '/';
-  const assets = names.filter(name => name.startsWith(prefix) && /\.(?:html?|m?js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf)$/i.test(name));
+  const assets = names.filter(name => name.startsWith(prefix) && /\.(?:html?|m?js|css|json|txt|csv|tsv|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf)$/i.test(name));
   const rank = (file: string) => /\.html?$/i.test(file) ? 0 : /\.(?:css|m?js)$/i.test(file) ? 1 : 2;
   assets.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-  let bytes = 0, incomplete = false;
+  let incomplete = false;
   // Read the selected entry first even if the APK has many auxiliary pages.
   for (const name of [html[0], ...assets.filter(n => n !== html[0])]) {
+    exclude.add(name);
     const size = archive.size(name)!;
-    if (files.size >= 256 || size > 2 * mib || bytes + size > 8 * mib) { incomplete = true; continue; }
+    if (!budget.files || size > 2 * mib || size > budget.bytes) { incomplete = true; continue; }
     files.set(name.slice(prefix.length), await archive.read(name, size, signal));
-    bytes += size;
+    budget.files--; budget.bytes -= size;
   }
   const pages = html.filter(name => name.startsWith(prefix) && files.has(name.slice(prefix.length)))
     .slice(0, 80).map(label => ({ id: 'web:' + label.slice(prefix.length), label }));
@@ -88,31 +75,62 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
     } else if (tableSize) { notes.push('资源表超过轻量读取上限。'); }
     const manifest = parseApkXml(await apk.read('AndroidManifest.xml', 512 * 1024, signal));
     if (manifest.name !== 'manifest') { throw new Error('APK 的 AndroidManifest.xml 缺少 manifest 根节点。'); }
-    const app = manifest.children.find(n => n.name === 'application');
-    const pkg = manifest.attributes.package ?? '';
+    const analysis = inspectApk(apk, manifest);
+    const { pkg, app, report } = analysis;
     const label = table.resolve(app?.attributes['android:label'] ?? '');
     const meta = { title: label && !label.startsWith('@') ? label : pkg || fallbackName, packageName: pkg,
-      version: table.resolve(manifest.attributes['android:versionName'] ?? ''), activity: launcher(app) };
-    let web = await readWeb(apk, false, signal);
+      version: table.resolve(manifest.attributes['android:versionName'] ?? ''), activity: analysis.launcher || analysis.activities[0] || '', inspection: report };
+    // A single package may have several web roots plus an Activity. Keep
+    // their scripts, link targets and service bindings separate, with one
+    // combined allocation budget. A Python entry can serve external assets.
+    const sources: WebSource[] = [];
+    const budget = { files: 256, bytes: 8 * mib };
+    async function collect(archive: ApkArchive, embedded: boolean) {
+      const exclude = new Set<string>();
+      for (let i = 0; i < 3 && budget.files && budget.bytes; i++) {
+        const source = await readWeb(archive, embedded, signal, exclude, budget);
+        if (source.incomplete) notes.push('部分网页资源超过轻量预览预算，页面可能不完整。');
+        if (!source.pages.length) break;
+        if (embedded) for (const p of source.pages) p.label = 'app.imy/' + p.label;
+        sources.push(source);
+      }
+    }
+    await collect(apk, false);
     const bundled = 'assets/chaquopy/app.imy';
     const bundleSize = apk.size(bundled);
-    let rail: RailApplication | undefined;
-    if ((!web.pages.length || webPriority(web.pages[0].label) > 1) && bundleSize) {
+    if (bundleSize) {
       if (bundleSize <= 8 * mib) {
         try {
           const bytes = await apk.read(bundled, 8 * mib, signal);
           nested = await ApkArchive.open(bytes, signal);
-          const candidate = await readWeb(nested, true, signal);
-          if (candidate.pages.length) {
-            web = candidate;
-            if (pkg === 'com.ticketplan.rail' && web.files.get('app.js')?.includes('/api/live/catalog')) {
-              rail = await readRailService(apk, nested, bytes, signal);
-            }
+          await collect(nested, true);
+          const { readPythonApp } = await import('./apk-service');
+          for (const source of sources) {
+            const detected = await readPythonApp(apk, nested, bytes, source.files, signal);
+            if (!detected) continue;
+            if (detected.rail) source.rail = detected.service; else source.api = detected.service;
+            if ('unavailable' in detected.service) report.limits.push(detected.service.unavailable);
+            else report.engines.push('Python 3.13 · ' + detected.service.mode.toUpperCase());
+          }
+          if (!sources.some(s => s.rail || s.api) && nested.names().some(key => /\.pyc?$/.test(key))) {
+            report.limits.push('已找到 Python 代码，未识别出受支持的包内 API 服务。');
           }
         } catch { aborted(signal); notes.push('内嵌应用资源包无法读取。'); }
       } else { notes.push('内嵌应用资源包超过 8 MiB 的轻量读取上限。'); }
     }
-    if (web.incomplete) { notes.push('部分网页资源超过轻量预览预算，页面可能不完整。'); }
+    const rank = (source: WebSource) => source.api || source.rail ? -1 : webPriority(source.pages[0].label);
+    sources.sort((a, b) => rank(a) - rank(b));
+    const webPages = new Map<string, { source: WebSource; file: string }>();
+    for (const [i, source] of sources.entries()) {
+      const webRoot = i ? 'web' + i + ':' : 'web:';
+      for (const p of source.pages) {
+        const file = p.id.slice(4);
+        p.id = webRoot + file;
+        if (i) p.webRoot = webRoot;
+        webPages.set(p.id, { source, file });
+      }
+    }
+    const preferWeb = sources.length && rank(sources[0]) <= 0;
     const layouts = new Map<string, Buffer>();
     const layoutNames = new Map(table.layouts().map(item => [item.path, item.name]));
     for (const name of apk.names()) {
@@ -125,62 +143,124 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
     const pages: Page[] = [];
     for (const name of [...layoutNames.keys()].sort((a, b) => priority(a) - priority(b) || Number(!a.startsWith('res/layout/')) - Number(!b.startsWith('res/layout/')) || a.localeCompare(b))) {
       const size = apk.size(name);
-      if (!size || size > 512 * 1024 || layoutBytes + size > 3 * mib || layouts.size >= 80) { continue; }
+      if (!size || size > 512 * 1024 || layoutBytes + size > 3 * mib || layouts.size >= 384) { continue; }
       layouts.set(name, await apk.read(name, size, signal)); layoutBytes += size;
       pages.push({ id: 'layout:' + name, label: layoutNames.get(name) + ' · ' + name });
     }
     const abi = [...apk.abis].sort().join('、');
+    if (pages.length) report.engines.push('XML 布局');
+    if (sources.length) report.engines.push('网页');
+    const labels = new Map(analysis.manifestEntries.map(entry => [entry.name, table.resolve(entry.label).slice(0, 110)]));
+    const caption = (name: string) => {
+      const label = labels.get(name);
+      return label && !label.startsWith('@') && label !== name ? label + ' · ' + name : name;
+    };
     let canvas: CanvasApp | undefined;
-    if (pkg === 'com.cloudmeadow.game' && apk.size('classes.dex')) {
-      progress('正在准备应用画布和交互逻辑');
+    const interactive = new Map<string, CanvasApp['entries'][number]>();
+    if (analysis.dex.length && analysis.activities.length && !preferWeb) {
+      progress('正在识别应用入口、控件和绘图接口');
       try {
         const { prepareCanvas } = await import('./canvas-page');
-        canvas = await prepareCanvas(apk, table, pkg, meta.activity, signal);
-        pages.unshift({ id: 'canvas:main', label: meta.title + ' · 交互画布' });
+        canvas = await prepareCanvas(apk, table, analysis, layouts, signal);
+        const items = canvas.entries.map((entry, i) => {
+          const id = entry.kind + ':' + (i === 0 ? 'main' : entry.type);
+          interactive.set(id, entry);
+          return { id, label: (entry.kind === 'canvas' ? '交互画布' : '交互界面') + ' · ' + caption(entry.name) };
+        });
+        if (analysis.launcher && canvas.entries[0].name !== analysis.launcher) {
+          report.limits.push('启动页未能加载，已列出其他兼容页面。');
+        }
+        if (analysis.internet) report.components.push('声明联网权限，可通过浏览器发出 HTTP 请求');
+        report.engines.push(...new Set(canvas.entries.map(e => e.kind === 'canvas' ? 'Canvas' : 'Android 控件')));
+        pages.unshift(...items);
       } catch (error) {
         aborted(signal);
-        notes.push('无法加载此版本的画布。' + (error instanceof Error ? error.message : ''));
+        report.limits.push(error instanceof Error ? error.message : '无法识别应用的界面入口。');
       }
+    } else if (analysis.dex.length && !analysis.activities.length) {
+      report.limits.push('清单中没有可用的 Activity 入口。');
     }
-    const info = (apk.size('classes.dex')
-      ? '未找到网页或 XML 布局。此应用可能通过代码绘制界面，当前版本尚未适配它的运行接口。'
-      : '安装包内未找到可预览的网页、XML 布局或应用画布。') + (abi ? ' 包含原生库：' + abi + '。' : '');
-    if (web.pages.length && webPriority(web.pages[0].label) <= 1) { pages.unshift(...web.pages); }
-    else { pages.push(...web.pages); }
-    const initial = pages[0]?.id ?? '';
-    const webBuilder = web.pages.length ? (await import('./apk-web')).buildApkWebPage : undefined;
-    const setup = rail ? (await import('./rail-bridge')).installRailBridge : undefined;
-    return { initial, render(id, nonce) {
+    const available = new Set(canvas?.entries.map(entry => entry.name));
+    const deferred = new Map<string, string>();
+    if (analysis.dex.length && (canvas || preferWeb || analysis.activities.length > 1)) {
+      for (const [i, name] of analysis.activities.slice(0, 512).entries()) {
+        if (available.has(name)) continue;
+        const id = 'entry:' + i;
+        deferred.set(id, name);
+        pages.push({ id, label: '按需分析 · ' + caption(name), deferred: name });
+      }
+      // Do not present an unverified secondary activity as a successful start.
+      if (deferred.size) report.components.push(`${deferred.size} 个入口可按需分析`);
+    }
+    if (analysis.activities.length > 512) report.limits.push('最多列出 512 个 Activity 入口。');
+    const info = (report.limits.length ? report.limits.join(' ') : '安装包内未找到可预览的网页、布局或可执行的 Activity。') +
+      (abi ? ' 包含原生库：' + abi + '。' : '');
+    const web = sources.flatMap(s => s.pages);
+    if (preferWeb || !canvas && sources.length && rank(sources[0]) === 1) pages.unshift(...web);
+    else pages.push(...web);
+    const initial = pages.find(page => !deferred.has(page.id))?.id ?? '';
+    const webBuilder = web.length ? (await import('./apk-web')).buildApkWebPage : undefined;
+    const railSetup = sources.some(s => s.rail) ? (await import('./rail-bridge')).installRailBridge : undefined;
+    const apiSetup = sources.some(s => s.api) ? (await import('./apk-service')).installApiBridge : undefined;
+    const activity = async (name: string, nonce: string, abort?: AbortSignal): Promise<PageDocument> => {
+      const index = analysis.activities.indexOf(name);
+      if (index < 0 || index >= 512) throw new Error('清单中没有可打开的目标。');
+      const id = 'entry:' + index;
+      const known = [...interactive].find(([, entry]) => entry.name === name);
+      if (known) return render(known[0], nonce);
+      if (!deferred.has(id)) throw new Error('当前页面无法单独打开。');
+      const archive = await ApkArchive.open(file, abort);
+      try {
+        const { prepareCanvas } = await import('./canvas-page');
+        const target = await prepareCanvas(archive, table, analysis, layouts, abort, name);
+        aborted(abort);
+        return render(id, nonce, target);
+      } catch (e) {
+        aborted(abort);
+        return { state: { ...meta, activity: name, kind: 'info', pages, selected: id,
+          detail: e instanceof Error ? e.message : '无法识别页面入口。' }, page: '' };
+      } finally { archive.close(); }
+    };
+    function render(id: string, nonce: string, target?: CanvasApp): PageDocument {
       if (id && !pages.some(page => page.id === id)) { throw new Error('选中的 APK 资源不存在。'); }
-      const kind = id === 'canvas:main' ? 'canvas' : id.startsWith('web:') ? 'web' : id.startsWith('layout:') ? 'layout' : 'info';
-      const service = id === 'web:index.html' ? rail : undefined;
+      const selected = target?.entries[0] ?? interactive.get(id);
+      const runtime = target ?? canvas;
+      const record = webPages.get(id);
+      const kind = selected?.kind ?? (record ? 'web' : id.startsWith('layout:') ? 'layout' : 'info');
+      const service = record && id === record.source.pages[0].id ? record.source.rail : undefined;
+      const backend = record?.source.api;
       let detail = info, page = '';
       try {
-        if (kind === 'canvas') {
-          detail = '运行包内画布与交互逻辑。点击画面后可用方向键、回车和 Esc，图鉴支持滚轮翻页。';
-          page = canvas!.render(nonce);
-        } else if (kind === 'web') {
+        if (selected) {
+          detail = selected.kind === 'canvas'
+            ? '按应用代码绘制画面。可点击、拖动和滚动，按 Esc 返回。'
+            : '运行应用界面和已支持的控件事件。按 Esc 返回上一页。';
+          page = runtime!.render(nonce, selected.type);
+        } else if (record) {
+          const { files } = record.source;
           detail = service ? ('unavailable' in service ? service.unavailable : '使用 APK 内的 Python 服务，通过宿主机查询 12306。')
-            : '包内网页脚本自动运行，可通过宿主机联网。';
+            : backend ? ('unavailable' in backend ? backend.unavailable : '网页脚本自动运行，包内 API 在隔离的 Python 环境处理。')
+              : '包内网页脚本自动运行，可通过宿主机联网。';
           const parameters: string[] = [];
           if (service) {
             parameters.push('unavailable' in service ? '' : meta.version || 'preview');
             const guide = 'train-prefix-guide.html';
-            if (web.files.has(guide)) {
-              try { parameters.push(webBuilder!(guide, web.files, nonce)); }
+            if (files.has(guide)) {
+              try { parameters.push(webBuilder!(guide, files, nonce)); }
               catch { /* Keep the planner available if its optional guide is malformed. */ }
             }
           }
-          page = webBuilder!(id.slice(4), web.files, nonce, service ? setup : undefined, parameters);
+          page = webBuilder!(record.file, files, nonce, service ? railSetup : backend ? apiSetup : undefined, parameters);
         } else if (kind === 'layout') {
-          detail = '按 APK 内的 XML 近似呈现布局。控件事件、业务数据和运行时生成的界面需要 Android 环境。';
+          detail = '单独查看 XML 时仅呈现布局。可从左侧选择交互界面测试控件事件。';
           page = buildApkLayout(layouts.get(id.slice(7))!, table, nonce);
         }
       } catch (error) {
         return { state: { ...meta, kind: 'info', detail: '此资源无法呈现。' + (error instanceof Error ? error.message : String(error)),
           pages, selected: id }, page: '' };
       }
-      return { state: { ...meta, kind, detail: [detail, ...notes].join(' '), pages, selected: id }, page, rail: service, canvas: kind === 'canvas' ? canvas : undefined };
-    } };
+      return { state: { ...meta, activity: selected?.name ?? meta.activity, kind, detail: [detail, ...new Set(notes)].join(' '), pages, selected: id }, page, rail: service, api: backend, canvas: selected ? runtime : undefined };
+    }
+    return { initial, render: (id, nonce) => render(id, nonce), activity };
   } finally { nested?.close(); apk.close(); }
 }

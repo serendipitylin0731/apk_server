@@ -3,11 +3,14 @@ import { DOMParser, type Element } from '@xmldom/xmldom';
 export interface ApkXmlNode {
   name: string;
   attributes: Record<string, string>;
+  attributeIds?: Record<number, string>;
   children: ApkXmlNode[];
   text: string;
 }
 export interface ApkResourceTable {
   resolve(value: string): string;
+  array(id: number): string[] | undefined;
+  entries(): IterableIterator<[string, number]>;
   layouts(): { name: string; path: string }[];
 }
 
@@ -122,7 +125,7 @@ function textXml(xml: string): ApkXmlNode {
   return convert(document.documentElement, 1);
 }
 
-export function parseApkXml(data: Buffer): ApkXmlNode {
+export function parseApkXml(data: Buffer, keepAttributeIds = false): ApkXmlNode {
   requireFormat(data.length > 0 && data.length <= xmlLimit, 'XML 大小');
   if (data[0] !== 3) {
     if (data[0] === 0xff && data[1] === 0xfe) return textXml(data.toString('utf16le', 2));
@@ -133,12 +136,18 @@ export function parseApkXml(data: Buffer): ApkXmlNode {
   const stack: ApkXmlNode[] = [];
   const prefixes = new Map<number, string[]>();
   let root: ApkXmlNode | undefined, strings: Strings | undefined;
+  let resourceIds: Buffer | undefined;
   let nodes = 0, used = 0, chunks = 0;
   for (let pos = xml.body; pos < xml.end;) {
     const item = chunkAt(data, pos, xml.end); pos = item.end;
     requireFormat(++chunks <= 7000, 'XML 块数超限');
     const p = item.body;
     if (item.type === 1) { strings = new Strings(data, item); continue; }
+    if (item.type === 0x180 && keepAttributeIds) {
+      requireFormat((item.end - p) % 4 === 0, 'XML 属性资源索引');
+      resourceIds = data.subarray(p, item.end);
+      continue;
+    }
     if (item.type < 0x100 || item.type > 0x104) continue;
     if (!strings) throw new Error('APK XML 缺少字符串池');
     requireFormat(p + 8 <= item.end, 'XML 节点');
@@ -155,8 +164,13 @@ export function parseApkXml(data: Buffer): ApkXmlNode {
       const result = node(strings.get(second)); used += result.name.length;
       for (let i = 0; i < count; i++) {
         const a = start + i * stride, ns = data.readUInt32LE(a);
-        const local = strings.get(data.readUInt32LE(a + 4));
+        const index = data.readUInt32LE(a + 4);
+        const local = strings.get(index);
         const key = attrName(ns === none ? null : strings.get(ns), local, prefixes.get(ns)?.at(-1));
+        if (resourceIds && (index + 1) * 4 <= resourceIds.length) {
+          const id = resourceIds.readUInt32LE(index * 4);
+          if (id) (result.attributeIds ??= {})[id] = key;
+        }
         const raw = data.readUInt32LE(a + 8);
         const value = raw === none ? scalar(data[a + 15], data.readUInt32LE(a + 16), strings) : strings.get(raw);
         used += key.length + value.length; result.attributes[key] = value;
@@ -178,7 +192,9 @@ export function parseApkXml(data: Buffer): ApkXmlNode {
 interface Resource { value: string; score: number }
 export function parseApkResources(data?: Buffer): ApkResourceTable {
   const values = new Map<number, Resource>(), names = new Map<string, number>();
-  const table: ApkResourceTable = { resolve(original) {
+  const arrays = new Map<number, string[]>();
+  let arrayItems = 0;
+  const table: ApkResourceTable = { entries: () => names.entries(), resolve(original) {
     let value = original;
     const seen = new Set<number>();
     for (let depth = 0; value.startsWith('@') && depth < 16; depth++) {
@@ -190,6 +206,8 @@ export function parseApkResources(data?: Buffer): ApkResourceTable {
       seen.add(id); value = entry.value;
     }
     return value;
+  }, array(id) {
+    return arrays.get(id)?.map(v => table.resolve(v));
   }, layouts() {
     const entries: { name: string; path: string }[] = [];
     for (const key of names.keys()) {
@@ -244,9 +262,25 @@ export function parseApkResources(data?: Buffer): ApkResourceTable {
         const entry = base + offset;
         requireFormat(entry + 8 <= type.end, '资源值边界');
         const entryFlags = data.readUInt16LE(entry + 2);
-        if (entryFlags & 1) continue; // Styles and other bags have no single scalar value.
         let key: number, value: string;
-        if (entryFlags & 8) {
+        if (entryFlags & 1) {
+          if (typeName !== 'array') continue;
+          const size = data.readUInt16LE(entry);
+          requireFormat(size >= 16 && entry + size <= type.end, '数组资源头');
+          const length = data.readUInt32LE(entry + 12);
+          requireFormat(entry + size + length * 12 <= type.end, '数组资源边界');
+          if (length > 512 || arrayItems + length > 16384) continue;
+          const items: string[] = [];
+          for (let i = 0; i < length; i++) {
+            const v = entry + size + i * 12 + 4;
+            requireFormat(data.readUInt16LE(v) === 8, '数组资源元素');
+            const text = scalar(data[v + 3], data.readUInt32LE(v + 4), strings);
+            chars += text.length;
+            items.push(text);
+          }
+          arrays.set(resId, items); arrayItems += length;
+          key = data.readUInt32LE(entry + 4); value = '';
+        } else if (entryFlags & 8) {
           key = data.readUInt16LE(entry);
           value = scalar(entryFlags >> 8, data.readUInt32LE(entry + 4), strings);
         } else {

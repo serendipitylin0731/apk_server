@@ -51,7 +51,7 @@ module.exports = function streams(env) {
     return stream.at - count;
   }
   api('ByteArrayInputStream DataInput DataInputStream InputStream BufferedInputStream InputStreamReader BufferedReader',
-    (o, name, [x], m, type) => {
+    (o, name, [x, offset = 0, length], m, type) => {
       const s = o.stream;
       switch (name) {
         case '<init>':
@@ -67,11 +67,17 @@ module.exports = function streams(env) {
         case 'available': return s.bytes.length - s.at;
         case 'mark': s.mark = s.at; return;
         case 'reset': s.at = s.mark; return;
+        case 'readAllBytes': {
+          const bytes = s.bytes.slice(s.at);
+          allocate(bytes.length); s.at = s.bytes.length; return bytes;
+        }
         case 'read': {
           if (s.at === s.bytes.length) return -1;
           if (!x) return s.bytes[s.at++];
-          const count = Math.min(x.length, s.bytes.length - s.at);
-          x.set(s.bytes.subarray(s.at, s.at + count)); s.at += count; return count;
+          const n = length ?? x.length;
+          if (offset < 0 || n < 0 || offset + n > x.length) throw error('IndexOutOfBoundsException');
+          const count = Math.min(n, s.bytes.length - s.at);
+          x.set(s.bytes.subarray(s.at, s.at + count), offset); s.at += count; return count;
         }
         case 'readBoolean': return s.bytes[read(s, 1)] !== 0;
         case 'readByte': return s.view.getInt8(read(s, 1));
@@ -99,13 +105,16 @@ module.exports = function streams(env) {
     const offset = reserve(o.stream, bytes.length);
     o.stream.bytes.set(bytes, offset);
   };
-  api('ByteArrayOutputStream DataOutputStream DataOutput', (o, name, [x, at, size], m, type) => {
+  api('ByteArrayOutputStream DataOutputStream DataOutput OutputStream BufferedOutputStream', (o, name, [x, at, size], m, type) => {
     const s = o.stream;
     switch (name) {
-      case '<init>': o.stream = x ? x.stream : input(new Uint8Array(256)); return;
+      case '<init>': o.stream = x?.stream ?? input(new Uint8Array(256)); return;
       case 'size': return s.at;
       case 'toByteArray': allocate(s.at); return s.bytes.slice(0, s.at);
-      case 'write': env.writeBytes(o, x.subarray(at, at + size)); return;
+      case 'write':
+        if (typeof x === 'number') { const index = reserve(s, 1); s.bytes[index] = x; return; }
+        env.writeBytes(o, size === undefined ? x : x.subarray(at, at + size)); return;
+      case 'toString': return decoder.decode(s.bytes.subarray(0, s.at));
       case 'writeBoolean':
       case 'writeByte': { const pos = reserve(s, 1); s.view.setInt8(pos, x); return; }
       case 'writeShort': { const pos = reserve(s, 2); s.view.setInt16(pos, x); return; }

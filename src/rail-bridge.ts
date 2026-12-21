@@ -4,10 +4,8 @@ import { downloadRail, downloadTimetable, stationUrl, timetableUrl } from './rai
 import type { PythonService } from './python-service';
 import { ServiceError } from './types';
 
-export interface PythonBundle { app: Buffer; requirements: Buffer; timetable?: boolean }
-export type RailApplication = PythonBundle | { unavailable: string };
-export interface RailRequest { method: 'GET' | 'POST'; path: string; body: string; localUI: boolean }
-export interface RailReply { status: number; body: string; notice?: string }
+import type { PythonApp as RailApplication, ApiRequest as RailRequest, ApiReply as RailReply } from './apk-service';
+export type { RailApplication, RailRequest, RailReply };
 
 const getPath = /^\/(?:health|api\/(?:datasets|stations(?:\?dataset=[a-zA-Z0-9._%~-]{1,512})?|live\/(?:catalog|jobs\/[a-f0-9]{32})))$/;
 const postPath = /^\/api\/(?:community\/refresh|live\/(?:estimate|sync|jobs(?:\/[a-f0-9]{32}\/stop)?))$/;

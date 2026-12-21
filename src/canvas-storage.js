@@ -1,77 +1,111 @@
-// Scoped storage for SharedPreferences and the app's image catalog. No SQL
-// from an APK reaches a database engine. A user gesture is required to pick files.
+// Namespaces and keys are opaque data. The bridge chooses the snapshot
+// directory from the verified APK digest, never from a storage request.
 module.exports = function storage(env) {
   'use strict';
-  const { api, error, unsupported, call } = env;
+  const { api, error, unsupported, call, bounded } = env;
   const prefs = new Map();
-  let rows = [], length = 0;
+  let unscoped;
+  const get = namespace => {
+    if (!prefs.has(namespace)) {
+      bounded(prefs.size, 64);
+      const entry = unscoped || new Map();
+      unscoped = null; prefs.set(namespace, entry);
+    }
+    return prefs.get(namespace);
+  };
+  const encode = (kind, value) => {
+    if (kind === 'Long') return String(value);
+    if (kind === 'Boolean') return !!value;
+    if (kind === 'StringSet') { bounded(value.set.size, 512); return [...value.set]; }
+    return value;
+  };
+  const decode = (kind, value) => {
+    if (kind === 'Long') return BigInt(value);
+    if (kind === 'StringSet') return { set: new Set(value) };
+    return value;
+  };
   env.restore = async () => {
     const snapshot = await env.request('restore');
-    for (const pair of snapshot.prefs) prefs.set(...pair);
-    rows = snapshot.images;
-    length = JSON.stringify(rows).length;
+    prefs.clear(); unscoped = null;
+    const legacy = new Map();
+    for (const pair of snapshot.prefs) {
+      if (pair.length === 2) legacy.set(pair[0], ['String', pair[1]]);
+      else get(pair[0]).set(pair[1], [pair[2], pair[3]]);
+    }
+    if (legacy.size) unscoped = legacy;
+    env.restoreTables(snapshot.images);
   };
-  const persist = (key, data) => env.request(key, data).catch(() => env.note('无法保存预览进度，请检查工作区可用空间。'));
-  api('SharedPreferences SharedPreferences$Editor', (o, name, [key, value], m, type) => {
-    switch (name) {
-      case 'getString': return prefs.get(key) ?? value;
-      case 'edit': return { pending: new Map() };
-      case 'putString': o.pending.set(key, value); return o;
-      case 'apply':
-      case 'commit':
-        if (o.pending.size) {
-          for (const [key, value] of o.pending) {
-            if (value === 0) prefs.delete(key); else prefs.set(key, value);
+  const persist = env.persist = (key, data) => env.request(key, data).catch(() => {
+    env.note('预览存储空间不足或工作区不可写。');
+    return false;
+  });
+  let writing = false, changed = false;
+  async function save() {
+    changed = true;
+    if (writing) return;
+    writing = true;
+    try {
+      do {
+        changed = false;
+        const entries = [];
+        let budget = 524288;
+        for (const [space, records] of prefs) {
+          for (const [key, pair] of records) {
+            const value = pair[1];
+            budget -= space.length + key.length + 32 + (Array.isArray(value)
+              ? value.reduce((n, s) => n + s.length + 4, 0) : String(value).length);
+            if (budget < 0 || entries.length >= 1024) { budget = -1; break; }
+            entries.push([space, key, ...pair]);
           }
-          o.pending.clear();
-          persist('save', [...prefs]);
+          if (budget < 0) break;
         }
-        return true;
-      default: unsupported(type, name);
+        if (budget < 0) {
+          env.note('偏好设置超出预览的 512 KiB 上限。'); break;
+        }
+        await persist('save', entries);
+      } while (changed);
+    } finally { writing = false; }
+  }
+  api('SharedPreferences SharedPreferences$Editor', (o, name, [key, value], m, type) => {
+    const space = o.namespace || '';
+    if (/^get(?:String|Int|Boolean|Float|Long|StringSet)$/.test(name)) {
+      const pair = get(space).get(key);
+      if (!pair) return value;
+      if (pair[0] !== name.slice(3)) throw error('ClassCastException');
+      return decode(pair[0], pair[1]);
     }
-  });
-  api('ContentValues SQLiteOpenHelper SQLiteDatabase Cursor', (o, name, [x, y, z], m, type) => {
+    if (/^put(?:String|Int|Boolean|Float|Long|StringSet)$/.test(name)) {
+      bounded(o.pending.size, 1024);
+      const kind = name.slice(3);
+      o.pending.set(key, value === 0 && kind.startsWith('String') ? null : [kind, encode(kind, value)]);
+      return o;
+    }
     switch (name) {
-      case '<init>': o.values = new Map(); return;
-      case 'put': o.values.set(x, y); return;
-      case 'getWritableDatabase':
-      case 'getReadableDatabase': return {};
-      case 'execSQL':
-      case 'close': return;
-      case 'insertWithOnConflict': {
-        const values = z.values, skin = values.get('skin').integer, digest = values.get('digest');
-        if (x !== 'art' || rows.some(r => r.skin === skin && r.digest === digest)) return -1n;
-        const row = { id: rows.length + 1, skin, name: values.get('name'), digest, image: env.encode(values.get('image')) };
-        const size = JSON.stringify(row).length + 1;
-        if (rows.length >= 128 || length + size > 4 * 1024 * 1024) {
-          env.note('预览的自选图片已达 4 MiB 或 128 张上限。');
-          return -1n;
+      case 'contains': return get(space).has(key);
+      case 'getAll': return { entries: new Map([...get(space)].map(([k, [kind, v]]) => [k,
+        kind.startsWith('String') ? decode(kind, v) : { integer: decode(kind, v) }])) };
+      case 'edit': return { pending: new Map(), namespace: space };
+      case 'remove': bounded(o.pending.size, 1024); o.pending.set(key, null); return o;
+      case 'clear': o.clear = true; return o;
+      case 'apply':
+      case 'commit': {
+        const values = get(space);
+        if (o.clear) values.clear();
+        for (const [k, v] of o.pending) {
+          if (v === null) values.delete(k);
+          else { bounded(values.size, 1024); values.set(k, v); }
         }
-        length += size; rows.push(row);
-        // Write once per import, after the app's worker has finished.
-        env.imagesChanged = true;
-        return BigInt(row.id);
+        o.pending.clear(); o.clear = false;
+        save();
+        return true;
       }
-      case 'rawQuery': {
-        let items;
-        if (x === 'SELECT id, skin, name FROM art ORDER BY id') items = rows.map(r => [r.id, r.skin, r.name]);
-        else if (x === 'SELECT id FROM art WHERE skin=? AND digest=?') {
-          items = rows.filter(r => String(r.skin) === y[0] && r.digest === y[1]).map(r => [r.id]);
-        } else if (x === 'SELECT image FROM art WHERE id=?') {
-          items = rows.filter(r => String(r.id) === y[0]).map(r => [env.decode(r.image)]);
-        } else unsupported(type, name);
-        return { items, index: -1 };
-      }
-      case 'moveToFirst': o.index = 0; return o.items.length > 0;
-      case 'moveToNext': return ++o.index < o.items.length;
-      case 'isNull': return o.items[o.index][x] == null;
-      case 'getLong': return BigInt(o.items[o.index][x]);
-      case 'getBlob':
-      case 'getInt':
-      case 'getString': return o.items[o.index][x];
       default: unsupported(type, name);
     }
   });
+  // A File is a browser object (in particular its .text is a function).
+  // Pass an opaque content URI to guest code and keep the actual file private.
+  const imports = new WeakMap();
+  let nextUri = 0;
   api('Intent ClipData ClipData$Item Uri ContentResolver', (o, name, [x], m, type) => {
     switch (name) {
       case '<init>':
@@ -80,14 +114,21 @@ module.exports = function storage(env) {
       case 'putExtra': return o;
       case 'getScheme': return 'content';
       case 'getClipData': return o;
-      case 'getItemCount': return o.files.length;
-      case 'getItemAt': return o.files[x];
+      case 'getItemCount': return o.files?.length ?? 0;
+      case 'getItemAt': return o.files?.[x] ?? 0;
       case 'getUri': return o;
-      case 'getData': return o.files[0];
-      case 'query': return { items: [[x.name]], index: -1 };
-      case 'openInputStream':
-        if (!(x instanceof File) || x.size > 8 * 1024 * 1024) throw error('IOException');
-        return x.arrayBuffer().then(b => ({ stream: env.input(new Uint8Array(b)) }));
+      case 'getData': return o.files?.[0] ?? 0;
+      case 'getType': return imports.get(x)?.type || 0;
+      case 'query': {
+        const file = imports.get(x);
+        return { items: file ? [[file.name, file.size]] : [], columns: ['_display_name', '_size'], index: -1 };
+      }
+      case 'openInputStream': {
+        const file = imports.get(x);
+        if (!file || file.size > 8 * 1024 * 1024) throw error('IOException');
+        env.allocate(file.size);
+        return file.arrayBuffer().then(b => ({ stream: env.input(new Uint8Array(b)) }));
+      }
       default: unsupported(type, name);
     }
   });
@@ -99,16 +140,26 @@ module.exports = function storage(env) {
       if (files.length > 128 || files.reduce((n, file) => n + file.size, 0) > 8 * 1024 * 1024) {
         env.note('请一次导入不超过 128 项、合计 8 MiB 的图片或 ZIP。'); return;
       }
-      if (files.length) env.enqueue(() => call(owner, 'onActivityResult', code, -1, { files }));
+      const handles = files.map(file => {
+        const uri = { text: 'content://apk.preview/picked/' + (++nextUri) };
+        imports.set(uri, file);
+        return uri;
+      });
+      if (handles.length) env.enqueue(() => call(owner, 'onActivityResult', code, -1, { files: handles }));
     };
+    picker.oncancel = () => env.enqueue(() => call(owner, 'onActivityResult', code, 0, 0));
     picker.click();
   };
-  api('Executors ExecutorService', (o, name, [x]) => {
-    if (name === 'newSingleThreadExecutor') return {};
-    if (name === 'execute') env.enqueue(async () => {
-      try { await call(x, 'run'); } finally {
-        if (env.imagesChanged) { env.imagesChanged = false; await persist('images', rows); }
-      }
-    });
+  api('Executors Executor ExecutorService', (o, name, [x], m, type) => {
+    if (['newSingleThreadExecutor', 'newFixedThreadPool', 'newCachedThreadPool'].includes(name)) return {};
+    if (name === 'shutdown' || name === 'shutdownNow') return;
+    if (name === 'execute') {
+      env.enqueue(async () => {
+        env.inTask = true;
+        try { await call(x, 'run'); } finally { env.inTask = false; await env.saveTables(); }
+      });
+      return;
+    }
+    unsupported(type, name);
   });
 };

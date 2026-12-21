@@ -38,7 +38,7 @@ function conversion(op: number, value: string) {
   ][op - 0x7b];
 }
 
-function parameters(method: DexMethod, registers: string[], isStatic: boolean) {
+function parameters(method: Pick<DexMethod, 'args'>, registers: string[], isStatic: boolean) {
   const args: string[] = [];
   let i = 0;
   if (!isStatic) { args.push(registers[i++]); }
@@ -50,10 +50,11 @@ function parameters(method: DexMethod, registers: string[], isStatic: boolean) {
   return args;
 }
 
-interface Budget { payload: number; source: number }
+interface Budget { payload: number; source: number; references: Set<number> }
 function translate(dex: CanvasDex, body: MethodBody, budget: Budget) {
   const { fields, strings, methods, types } = dex.info;
   const { id, registers, inputs, code, handlers } = body;
+  const ref = (kind: 'site' | 'string' | 'field' | 'method' | 'type', n: number) => body.refs?.[kind](n) ?? n;
   const method = methods[id], words = code.length / 2;
   const register = (i: number) => {
     ensure(Number.isInteger(i) && i >= 0 && i < registers, '寄存器越界');
@@ -113,24 +114,28 @@ function translate(dex: CanvasDex, body: MethodBody, budget: Budget) {
     else if (op <= 17) { s = `return ${register(hi)};`; }
     else if (op === 18) { s = put(a, String(b << 28 >> 28)); }
     else if (op === 19 || op === 22) { s = put(hi, short(word()) + (op === 22 ? 'n' : '')); }
-    else if (op === 20 || op === 23) { s = put(hi, number() + (op === 23 ? 'n' : '')); }
-    else if (op === 21) { s = put(hi, String(word() << 16)); }
+    else if (op === 20 || op === 21 || op === 23) {
+      const literal = op === 21 ? word() << 16 : number();
+      if (op !== 23 && literal > 0x01000000) budget.references.add(literal);
+      s = put(hi, literal + (op === 23 ? 'n' : ''));
+    }
     else if (op === 24) {
       ensure(pc + 4 <= words);
       s = put(hi, code.readBigInt64LE(pc * 2) + 'n'); pc += 4;
     } else if (op === 25) { s = put(hi, (BigInt(short(word())) << 48n) + 'n'); }
     else if (op === 26 || op === 27) {
-      const key = op === 26 ? word() : number();
+      const key = ref('string', op === 26 ? word() : number());
       ensure(key >= 0 && key < strings.length);
       s = put(hi, `str[${key}]`);
-    } else if (op === 28) { const t = word(); ensure(types[t]); s = put(hi, `clazz(${t})`); }
-    else if (op === 31) { const t = word(); ensure(types[t]); s = `checkCast(${register(hi)},${t});`; }
-    else if (op === 32) { const t = word(); ensure(types[t]); s = put(a, `+isA(${register(b)},${t})`); }
+    } else if (op === 28) { const t = ref('type', word()); ensure(types[t]); s = put(hi, `clazz(${t})`); }
+    else if (op === 29 || op === 30) { register(hi); } // Serialized callbacks have exclusive access.
+    else if (op === 31) { const t = ref('type', word()); ensure(types[t]); s = `checkCast(${register(hi)},${t});`; }
+    else if (op === 32) { const t = ref('type', word()); ensure(types[t]); s = put(a, `+isA(${register(b)},${t})`); }
     else if (op === 33) { s = put(a, `lengthOf(${register(b)})`); }
-    else if (op === 34) { const t = word(); ensure(types[t]); s = put(hi, `make(${t})`); }
-    else if (op === 35) { const t = word(); ensure(types[t]?.startsWith('[')); s = put(a, `arr(${t},${register(b)})`); }
+    else if (op === 34) { const t = ref('type', word()); ensure(types[t]); s = put(hi, `make(${t})`); }
+    else if (op === 35) { const t = ref('type', word()); ensure(types[t]?.startsWith('[')); s = put(a, `arr(${t},${register(b)})`); }
     else if (op === 36 || op === 37) {
-      const t = word(); ensure(types[t]?.startsWith('['));
+      const t = ref('type', word()); ensure(types[t]?.startsWith('['));
       const values = group(op === 37);
       s = `result=arr(${t},${values.length},[${values}]);`;
     } else if (op === 38) {
@@ -165,13 +170,13 @@ function translate(dex: CanvasDex, body: MethodBody, budget: Budget) {
       const pair = word(), array = register(pair & 255), key = register(pair >> 8);
       s = op < 0x4b ? put(hi, `getAt(${array},${key},${op})`) : `setAt(${array},${key},${register(hi)});`;
     } else if (op >= 0x52 && op <= 0x6d) {
-      const key = word(); ensure(fields[key]);
+      const key = ref('field', word()); ensure(fields[key]);
       if (op <= 0x58) { s = put(a, `get(${register(b)},${key})`); }
       else if (op <= 0x5f) { s = `set(${register(b)},${key},${register(a)});`; }
       else if (op <= 0x66) { s = put(hi, `load(${key})`); }
       else { s = `store(${key},${register(hi)});`; }
     } else if (op >= 0x6e && op <= 0x78 && op !== 0x73) {
-      const mid = word(), mode = op >= 0x74 ? op - 0x74 : op - 0x6e;
+      const mid = ref('method', word()), mode = op >= 0x74 ? op - 0x74 : op - 0x6e;
       const target = methods[mid];
       ensure(target);
       const operands = parameters(target, group(op >= 0x74), mode === 3);
@@ -187,6 +192,11 @@ function translate(dex: CanvasDex, body: MethodBody, budget: Budget) {
       const src = register(small ? pair & 255 : b), imm = String(small ? byte(pair >> 8) : short(pair));
       const operator = op - (small ? 0xd8 : 0xd0);
       s = put(small ? hi : a, operator === 1 ? arithmetic(operator, imm, src) : arithmetic(operator, src, imm));
+    } else if (op === 0xfc || op === 0xfd) {
+      const index = ref('site', word()), site = dex.info.dynamic?.[index];
+      ensure(site, '缺少动态调用点');
+      const args = parameters(site, group(op === 0xfd), true);
+      s = `result=dynamic(${index},[${args}]);`;
     } else { throw new Error('DEX 暂不支持指令 0x' + op.toString(16)); }
     blocks.set(start, s);
   }
@@ -212,8 +222,13 @@ function translate(dex: CanvasDex, body: MethodBody, budget: Budget) {
 // images. Arithmetic, drawing loops, collection callbacks and hit testing stay
 // synchronous. Interface calls include implementations in the calling APK.
 export function compileCanvas(dex: CanvasDex) {
-  const budget = { payload: 16_000, source: 1550_000 };
-  const parts = dex.bodies.map(body => translate(dex, body, budget));
+  const budget = { payload: 16_000, source: 1550_000, references: new Set<number>() };
+  const parts = [];
+  // References may bring in another class or a definition in classesN.dex.
+  for (const body of dex.bodies) {
+    parts.push(translate(dex, body, budget));
+    dex.expand?.();
+  }
   const { methods, types } = dex.info;
   const asyncIds = new Set<number>();
   const callers = new Map<number, number[]>();
@@ -226,6 +241,13 @@ export function compileCanvas(dex: CanvasDex) {
     return key;
   });
   const asyncApis = new Set([
+    ...['Landroid/app/', 'Landroidx/fragment/app/', 'Landroid/support/v4/app/'].flatMap(pkg =>
+      ['FragmentTransaction;commitNow', 'FragmentTransaction;commitNowAllowingStateLoss',
+        'FragmentManager;executePendingTransactions', 'FragmentManager;popBackStackImmediate'].map(method => pkg + method)),
+    ...['Ljava/net/URLConnection;', 'Ljava/net/HttpURLConnection;', 'Ljavax/net/ssl/HttpsURLConnection;', 'Ljava/net/URL;']
+      .flatMap(owner => ['openStream', 'connect', 'getInputStream', 'getResponseCode', 'getResponseMessage',
+        'getErrorStream', 'getHeaderField', 'getContentLength', 'getContentType'].map(name => owner + name)),
+    'Landroid/content/res/Resources;openRawResource', 'Landroid/graphics/BitmapFactory;decodeResource',
     'Landroid/content/res/AssetManager;open', 'Landroid/graphics/BitmapFactory;decodeStream',
     'Landroid/graphics/BitmapFactory;decodeByteArray', 'Landroid/graphics/Typeface;createFromAsset',
     'Landroid/content/ContentResolver;openInputStream', 'Ljava/util/zip/ZipInputStream;getNextEntry',
@@ -256,7 +278,8 @@ export function compileCanvas(dex: CanvasDex) {
   }).join(',\n');
   const traps = Object.fromEntries(dex.bodies.filter(body => body.handlers.length).map(body => [body.id, body.handlers]));
   return {
-    script: '({F,Fb,D,Db,str,make,arr,fill,clazz,checkCast,isA,invoke,get,set,load,store,getAt,setAt,lengthOf,cmp,divide,cast,tick,trap,fail})=>({' + code + '})',
+    script: '({F,Fb,D,Db,str,make,arr,fill,clazz,checkCast,isA,dynamic,invoke,get,set,load,store,getAt,setAt,lengthOf,cmp,divide,cast,tick,trap,fail})=>({' + code + '})',
+    references: budget.references,
     data: { ...dex.info, traps }
   };
 }

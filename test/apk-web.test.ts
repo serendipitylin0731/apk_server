@@ -84,3 +84,30 @@ test('bounds nesting and repeated image expansion before building the Webview me
   assert.ok(encoded);
   assert.doesNotMatch(Buffer.from(encoded, 'base64').toString(), /filter/);
 });
+
+test('module resolution follows the importing file, bounds imports and keeps all guest syntax in one nonced module', () => {
+  const assets = {
+    'js/app.mjs': 'import * as f from "./parts/value.js"; import("./next.mjs"); console.log(f.value)',
+    'js/parts/value.js': 'export { default as value } from "../data.js"',
+    'js/data.js': 'export default "</script><script>BAD</script>";',
+    'js/next.mjs': 'export const name="async"'
+  };
+  const doc = page('<script type="module" src="../js/app.mjs"></script>', assets);
+  const scripts = elements(doc).filter(e => e.tagName === 'script');
+  assert.equal(scripts.length, 1);
+  assert.equal(scripts[0].attrs.find(a => a.name === 'nonce')?.value, nonce);
+  const content = scripts[0].childNodes[0];
+  assert.ok(content.nodeName === '#text' && 'value' in content && content.value.includes('<\\/script><script>BAD<\\/script>'));
+  assert.ok(doc.includes('async') && doc.includes('Object.defineProperty'));
+  assert.doesNotMatch(doc, /<\/script>\s*<script>BAD|unsafe-eval|\bimport\s*\(/i);
+  assert.throws(() => page('<script type="module">import "https://example.org/other.js"</script>'), /未找到包内依赖/);
+  assert.throws(() => page('<script type="module">import(someVariable)</script>'), /字符串常量/);
+});
+
+test('relative data reads and links stay inside the embedded web root', () => {
+  const doc = page('<a href="../details.html">open</a><a href="https://example.org/external.html">external</a>' +
+    '<script>fetch("../data.json")</script>', { 'data.json': '"text"', 'details.html': '<main>data</main>' });
+  assert.match(doc, /data-apk-target="details.html"/);
+  assert.match(doc, /application\/json/);
+  assert.doesNotMatch(doc, /https:\/\/example\.org|allow-same-origin|acquireVsCodeApi/);
+});

@@ -2,70 +2,74 @@ module.exports = function dialogs(env) {
   'use strict';
   const { api, call, unsupported } = env;
   const dialog = document.getElementById('prompt');
+  let current;
+  function close(o, cancelled = false) {
+    if (o !== current) return;
+    current = undefined;
+    dialog.close(); env.focus();
+    if (cancelled && o.cancel) env.enqueue(() => call(o.cancel, 'onCancel', o));
+    if (o.dismiss) env.enqueue(() => call(o.dismiss, 'onDismiss', o));
+  }
   function show(o) {
-    const title = document.createElement('h2');
-    title.textContent = o.title;
-    const body = o.body.child, input = body.edit;
-    const control = document.createElement(input ? 'input' : 'pre');
-    const footer = document.createElement('footer');
-    const close = () => { dialog.close(); env.focus(); };
-    const confirm = ([, handler]) => {
-      if (input) body.text = control.value;
-      close();
-      if (handler) env.enqueue(() => call(handler, 'onClick', o, -1));
+    if (current) close(current);
+    current = o;
+    const title = document.createElement('h2'), footer = document.createElement('footer');
+    title.textContent = o.title || '';
+    dialog.replaceChildren(title);
+    dialog.oncancel = event => { event.preventDefault(); if (o.cancelable !== false) close(o, true); };
+    if (o.message) {
+      const text = document.createElement('pre'); text.textContent = o.message; dialog.append(text);
+    }
+    if (o.body) {
+      const view = typeof o.body === 'number' ? env.inflate(o.body) : o.body;
+      dialog.append(env.widgets.state(view).el);
+    }
+    const confirm = ([, listener], code) => {
+      if (listener) env.enqueue(() => call(listener, 'onClick', o, code));
+      close(o);
     };
-    if (input) {
-      control.placeholder = body.hint;
-      control.value = body.text;
-      control.maxLength = body.limit || 50;
-      control.inputMode = body.numeric ? 'numeric' : 'text';
-      control.setAttribute('aria-label', body.hint || o.title);
-      control.onkeydown = event => {
-        if (event.key === 'Enter' && !event.isComposing) {
-          event.preventDefault(); confirm(o.positive);
-        }
-      };
-    } else control.textContent = body.text;
-    for (const option of [o.negative, o.positive]) {
+    for (const [code, option] of [[-3, o.neutral], [-2, o.negative], [-1, o.positive]]) {
       if (!option) continue;
       const btn = document.createElement('button');
-      btn.textContent = option[0];
-      btn.onclick = () => confirm(option);
-      footer.append(btn);
+      btn.textContent = option[0]; btn.onclick = () => confirm(option, code); footer.append(btn);
     }
-    dialog.replaceChildren(title, control, footer);
+    dialog.append(footer);
+    const input = dialog.querySelector('input');
+    if (input) {
+      input.setAttribute('aria-label', input.placeholder || o.title || '');
+      input.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !event.isComposing && o.positive && current === o) {
+          event.preventDefault(); confirm(o.positive, -1);
+        }
+      }, { capture: true });
+    }
     dialog.showModal();
-    if (input) { control.focus(); control.select(); }
+    if (input) { input.focus(); input.select(); }
+    if (o.show) env.enqueue(() => call(o.show, 'onShow', o));
   }
-  api('EditText InputFilter$LengthFilter TextView ScrollView FrameLayout AlertDialog AlertDialog$Builder',
-    (o, name, a, m, type) => {
-      const [x] = a;
+  api('InputFilter$LengthFilter AlertDialog AlertDialog$Builder Dialog DialogInterface MaterialAlertDialogBuilder',
+    (o, name, [x, y], m, type) => {
+      const value = () => env.widgets.label(x, m.args[0]);
       switch (name) {
-        case '<init>':
-          if (type === 'EditText') o.edit = true;
-          if (type === 'InputFilter$LengthFilter') o.limit = x;
-          return;
-        case 'setTitle': o.title = x; return o;
-        case 'setHint': o.hint = x; return;
-        case 'setFilters': o.limit = x[0]?.limit; return;
-        case 'setInputType': o.numeric = x === 2; return;
-        case 'setText': o.text = typeof x === 'string' ? x : x.text; return;
-        case 'getText': return o.text;
-        case 'setView': o.body = x; return o;
-        case 'addView': o.child = x; return;
-        case 'setNegativeButton': o.negative = a; return o;
-        case 'setPositiveButton': o.positive = a; return o;
+        case '<init>': if (type === 'InputFilter$LengthFilter') o.limit = x; return;
+        case 'setTitle': o.title = value(); return o;
+        case 'setMessage': o.message = value(); return o;
+        case 'setView':
+        case 'setContentView': o.body = x; return o;
+        case 'setCancelable': o.cancelable = !!x; return o;
+        case 'setNegativeButton': o.negative = [value(), y]; return o;
+        case 'setNeutralButton': o.neutral = [value(), y]; return o;
+        case 'setPositiveButton': o.positive = [value(), y]; return o;
+        case 'setOnCancelListener': o.cancel = x; return o;
+        case 'setOnDismissListener': o.dismiss = x; return o;
+        case 'setOnShowListener': o.show = x; return o;
+        case 'setIcon': return o;
         case 'show': show(o); return o;
-        case 'dismiss': dialog.close(); return;
+        case 'dismiss': close(o); return;
+        case 'cancel': close(o, true); return;
+        case 'isShowing': return current === o;
         case 'getWindow':
         case 'create': return o;
-        case 'setSingleLine':
-        case 'setTextSize':
-        case 'setSelectAllOnFocus':
-        case 'setOnEditorActionListener':
-        case 'setPadding':
-        case 'setImeOptions':
-        case 'requestFocus': return true;
         default: unsupported(type, name);
       }
     });

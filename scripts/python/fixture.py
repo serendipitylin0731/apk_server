@@ -84,7 +84,26 @@ def start(files_dir):
     threading.Thread(target=server.serve_forever, daemon=True).start()
 """
 
+wsgi = """
+import socket
+
+def application(environ, start_response):
+    assert environ['PATH_INFO'] == '/api/echo'
+    assert environ['QUERY_STRING'] == 'sample=1'
+    assert environ['REQUEST_METHOD'] in {'POST', 'PATCH'}
+    try:
+        socket.socket()
+    except OSError:
+        pass
+    else:
+        raise RuntimeError('unexpected socket access')
+    data = environ['wsgi.input'].read()
+    start_response('201 Created', [('Content-Type', 'application/json')])
+    return [data]
+"""
+
 print(json.dumps({
-    "app": pack("ticket_plan_mobile/runtime", handler),
+    "app": pack("sample/runtime", handler),
+    "wsgi": pack("demo/catalog_backend", wsgi),
     "requirements": pack("fixture_dependency", "def check(data): assert data == b'transport-ok'"),
 }))

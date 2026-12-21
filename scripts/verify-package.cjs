@@ -8,12 +8,13 @@ const { pipeline } = require('node:stream/promises');
 const yauzl = require('yauzl');
 const { supported } = require('./build-runtime.cjs');
 
-const extensionModules = ['extension', 'local-apk', 'apk-archive', 'apk-layout', 'apk-resources', 'apk-web',
-  'canvas-dex', 'canvas-compiler', 'canvas-page', 'canvas-bridge', 'canvas-runtime', 'canvas-java', 'canvas-io',
-  'canvas-android', 'canvas-bitmap', 'canvas-graphics', 'canvas-screen', 'canvas-audio', 'canvas-dialog', 'canvas-storage',
+const extensionModules = ['extension', 'local-apk', 'app-inspection', 'apk-service', 'apk-modules', 'apk-web-runtime', 'apk-archive', 'apk-layout', 'apk-resources', 'apk-web',
+  'canvas-dex', 'canvas-compiler', 'canvas-page', 'canvas-resources', 'canvas-drawable', 'canvas-bridge', 'canvas-runtime', 'canvas-java', 'canvas-io',
+  'canvas-network', 'canvas-navigation', 'canvas-activity', 'canvas-fragments', 'canvas-widgets', 'canvas-recycler', 'canvas-layout', 'canvas-android',
+  'canvas-bitmap', 'canvas-graphics', 'canvas-screen', 'canvas-audio', 'canvas-database', 'canvas-dialog', 'canvas-storage',
   'rail-bridge', 'rail-catalog', 'rail-network', 'python-service', 'cache', 'io', 'types', 'webview', 'zip'];
 const mediaFiles = ['media/preview.js', 'media/preview.css', 'media/icon.png'];
-const runtimeDependencies = ['@xmldom/xmldom', 'parse5', 'yauzl'];
+const runtimeDependencies = ['@xmldom/xmldom', 'acorn', 'parse5', 'yauzl'];
 const required = ['extension.vsixmanifest', '[Content_Types].xml', 'extension/package.json', 'extension/readme.md',
   'extension/changelog.md', 'extension/license.txt', ...mediaFiles.map(file => 'extension/' + file),
   ...extensionModules.map(name => 'extension/dist/' + name + '.js')];
@@ -28,9 +29,9 @@ const nativeModule = /^extension\/dist\/python\/lib\/python3\.13\/lib-dynload\/[
 function vendorFile(name) {
   const prefix = 'extension/dist/node_modules/';
   if (!name.startsWith(prefix)) return false;
-  // Only the three production packages and their locked transitive dependencies.
+  // Only production packages and their locked transitive dependencies.
   const rest = name.slice(prefix.length);
-  const pkg = /^(?:@xmldom\/xmldom|parse5(?:\/node_modules\/entities)?|yauzl(?:\/node_modules\/pend)?)\/(.+)$/.exec(rest);
+  const pkg = /^(?:@xmldom\/xmldom|acorn|parse5(?:\/node_modules\/entities)?|yauzl(?:\/node_modules\/pend)?)\/(.+)$/.exec(rest);
   return !!pkg && !pkg[1].split('/').includes('node_modules') &&
     (/(?:^|\/)(?:licen[cs]e|notice|copying)(?:\.(?:md|txt))?$/i.test(pkg[1]) ||
      /\.(?:js|cjs|json)$/i.test(pkg[1]));
@@ -81,7 +82,7 @@ async function verifyPython(directory, standalone) {
   const runtime = path.join(directory, python);
   const windows = process.platform === 'win32';
   const guard = windows ? undefined : await fs.open(path.join(runtime, 'guard.so'), 'r');
-  let bundle;
+  let bundle, wsgi;
   try {
     const binary = windows ? path.join(runtime, 'windows/python.exe') : path.join(directory, executable);
     const options = { cwd: directory, encoding: 'utf8', windowsHide: true, timeout: 15_000 };
@@ -93,7 +94,8 @@ async function verifyPython(directory, standalone) {
     const selfTest = run(path.join(runtime, windows ? 'windows/win_sandbox.py' : 'worker.py'), '--check');
     if (selfTest.type !== 'isolated' || !selfTest.python.startsWith('3.13.')) throw new Error('内置 Python 隔离自检失败。');
     const fixture = run(path.join(__dirname, 'python', 'fixture.py'));
-    bundle = { app: Buffer.from(fixture.app, 'base64'), requirements: Buffer.from(fixture.requirements, 'base64') };
+    wsgi = { module: 'demo.catalog_backend', mode: 'wsgi', app: Buffer.from(fixture.wsgi, 'base64'), requirements: Buffer.alloc(0) };
+    bundle = { module: 'sample.runtime', mode: 'http', app: Buffer.from(fixture.app, 'base64'), requirements: Buffer.from(fixture.requirements, 'base64') };
   } finally { await guard?.close(); }
   // Exercise both sides of the packaged bridge without contacting live data
   // sources. A second immediate GET must be queued, not reported as offline.
@@ -119,6 +121,15 @@ async function verifyPython(directory, standalone) {
     network.downloadRail = original;
     await service.close();
   }
+  const { ApiBridge } = standalone('./apk-service');
+  const sample = new ApiBridge(wsgi, runtime, directory);
+  try {
+    const body = JSON.stringify({ message: '应用内回显' });
+    for (const method of ['POST', 'PATCH']) {
+      const response = await sample.request({ method, path: '/api/echo?sample=1', body });
+      if (response.status !== 201 || response.body !== body) throw new Error('VSIX 包内 WSGI 服务验证失败。');
+    }
+  } finally { await sample.close(); }
   if (windows && (await fs.readdir(path.join(directory, '.apk_server'))).length) throw new Error('Windows 服务临时文件未回收。');
 }
 

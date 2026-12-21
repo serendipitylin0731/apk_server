@@ -113,13 +113,19 @@ module.exports = function android(env) {
       }
     });
   const controls = document.getElementById('controls');
-  let provider, previous = '';
+  let owner, provider, previous = '';
   env.controls = async () => {
-    provider ??= await call(env.view, 'getAccessibilityNodeProvider');
+    if (owner !== env.view) {
+      owner = env.view; provider = null; previous = ''; controls.replaceChildren();
+    }
+    if (!env.drawing || !env.has(owner, 'getAccessibilityNodeProvider', 0)) return;
+    provider ??= await call(owner, 'getAccessibilityNodeProvider');
+    if (!provider) return;
     const root = await call(provider, 'createAccessibilityNodeInfo', -1);
     const nodes = [];
-    for (const id of root.children) {
-      const { label, bounds } = await call(provider, 'createAccessibilityNodeInfo', id);
+    for (const id of root?.children || []) {
+      const { label, bounds } = await call(provider, 'createAccessibilityNodeInfo', id) || {};
+      if (!bounds) continue;
       nodes.push({ id, label, bounds: [bounds.left, bounds.top, bounds.right, bounds.bottom] });
     }
     const signature = JSON.stringify(nodes);
