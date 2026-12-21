@@ -5,6 +5,7 @@ import { ApkCache } from './cache';
 import type { LocalApk, PageDocument } from './local-apk';
 import { aborted, CacheEntry, cancelled, isCancelled, message, Mode, Progress, Source } from './types';
 import { webviewHtml } from './webview';
+import type { RailBridge } from './rail-bridge';
 
 const viewType = 'apkPreview.editor';
 function fromUri(uri: vscode.Uri): Source {
@@ -51,18 +52,26 @@ class Preview implements vscode.Disposable {
   private busy = false;
   private error?: string;
   private abort?: AbortController;
-  private catalogAbort?: AbortController;
-  private catalogSequence = 0;
-  private catalogTask = Promise.resolve();
+  private service?: { id: number; bridge: RailBridge; searching: boolean };
+  private serviceSequence = 0;
+  private lastNotification = 0;
+  private serviceCleanup = Promise.resolve();
   private queue = Promise.resolve();
   private idleCleanup?: NodeJS.Timeout;
   private generation = 0;
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly output: vscode.OutputChannel) {}
 
+  private stopService(): void {
+    this.serviceSequence++;
+    if (this.service) {
+      this.serviceCleanup = this.service.bridge.close();
+      this.service = undefined;
+    }
+  }
+
   private clearDocument(): void {
-    this.catalogAbort?.abort();
-    this.catalogAbort = undefined;
+    this.stopService();
     this.rendered = undefined;
   }
 
@@ -98,6 +107,33 @@ class Preview implements vscode.Disposable {
   private async handle(data: Record<string, unknown>): Promise<void> {
     switch (data.command) {
       case 'ready': await this.state(); await this.document(); break;
+      case 'backgroundSearch': {
+        const service = this.service;
+        if (!service || data.serviceId !== service.id || !vscode.workspace.isTrusted) { return; }
+        if (data.phase === 'start') { service.searching = true; return; }
+        if (!service.searching) { return; }
+        service.searching = false;
+        if (this.panel?.visible !== false || Date.now() - this.lastNotification < 5000) { return; }
+        if (data.phase === 'complete' && typeof data.count === 'number' && Number.isSafeInteger(data.count) &&
+            data.count >= 0 && data.count <= 1000) {
+          void vscode.window.showInformationMessage(`轨迹已完成后台规划，共找到 ${data.count} 条方案。`);
+        } else if (data.phase === 'failed') {
+          void vscode.window.showWarningMessage('轨迹后台规划失败，请返回 APK 预览查看详情。');
+        } else { return; }
+        this.lastNotification = Date.now();
+        break;
+      }
+      case 'serviceRequest': {
+        const service = this.service;
+        const { id } = data;
+        if (!service || data.serviceId !== service.id || !vscode.workspace.isTrusted ||
+            typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) { return; }
+        const reply = await service.bridge.request(data);
+        if (this.service !== service) { return; }
+        if (reply.notice && reply.status >= 400) { this.output.appendLine(reply.notice); }
+        await this.panel?.webview.postMessage({ type: 'serviceReply', serviceId: service.id, id, ...reply });
+        break;
+      }
       case 'cancel': this.abort?.abort(cancelled()); break;
       case 'logs': this.output.show(true); break;
       case 'load':
@@ -226,28 +262,18 @@ class Preview implements vscode.Disposable {
   private async document(refresh = false): Promise<void> {
     const { panel, rendered, root } = this;
     if (!panel || !rendered || !root) { return; }
-    this.catalogAbort?.abort();
-    const catalogId = rendered.stationCatalog ? ++this.catalogSequence : undefined;
-    const sent = await panel.webview.postMessage({ type: 'localDocument', page: rendered.page,
-      scripts: rendered.state.kind === 'web', catalogId });
-    if (!sent || catalogId === undefined || catalogId !== this.catalogSequence || this.panel !== panel || this.rendered !== rendered) { return; }
-    // Load the catalog independently so slow networks never delay the page.
-    const controller = new AbortController();
-    this.catalogAbort = controller;
-    this.catalogTask = this.sendCatalog(panel, root, catalogId, refresh, controller.signal).catch(error => {
-      if (!controller.signal.aborted) { this.output.appendLine(message(error)); }
-    });
-  }
-
-  private async sendCatalog(panel: vscode.WebviewPanel, root: string, catalogId: number, refresh: boolean, signal: AbortSignal): Promise<void> {
-    const { loadStationCatalog } = await import('./rail-catalog');
-    const result = await loadStationCatalog(root, refresh, signal).catch(() => {
-      const error = '无法读取 12306 车站目录，请检查宿主机网络后重新加载预览。';
-      return { error, notice: error };
-    });
-    if (!signal.aborted && this.panel === panel && this.rendered?.stationCatalog && catalogId === this.catalogSequence) {
-      await panel.webview.postMessage({ type: 'stationCatalog', catalogId, ...result });
+    this.stopService();
+    const generation = this.serviceSequence;
+    if (rendered.rail && vscode.workspace.isTrusted) {
+      const { RailBridge } = await import('./rail-bridge');
+      await this.serviceCleanup;
+      if (this.serviceSequence !== generation || this.panel !== panel || this.rendered !== rendered) { return; }
+      const runtime = path.join(this.context.extensionUri.fsPath, 'dist', 'python');
+      this.service = { id: generation, bridge: new RailBridge(rendered.rail, runtime, root, refresh), searching: false };
     }
+    const sent = await panel.webview.postMessage({ type: 'localDocument', page: rendered.page,
+      scripts: rendered.state.kind === 'web', serviceId: this.service?.id });
+    if (!sent && this.serviceSequence === generation) { this.stopService(); }
   }
 
   dispose(): void {
@@ -256,7 +282,7 @@ class Preview implements vscode.Disposable {
     this.generation++; this.abort?.abort(cancelled()); this.panel = undefined;
     this.loaded = undefined; this.cache = undefined; this.root = undefined;
   }
-  async shutdown(): Promise<void> { this.dispose(); await this.queue; await this.catalogTask; }
+  async shutdown(): Promise<void> { this.dispose(); await this.queue; await this.serviceCleanup; }
 }
 
 async function askUrl(): Promise<Source | undefined> {

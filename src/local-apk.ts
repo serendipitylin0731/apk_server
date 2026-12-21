@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import { ApkArchive } from './apk-archive';
 import { parseApkResources, parseApkXml, ApkXmlNode } from './apk-resources';
 import { buildApkLayout } from './apk-layout';
+import type { RailApplication } from './rail-bridge';
 import { aborted, Progress } from './types';
 
 const mib = 1024 ** 2;
@@ -10,7 +11,7 @@ export interface LocalState {
   kind: 'web' | 'layout' | 'info'; title: string; packageName: string; version: string; activity: string;
   detail: string; pages: Page[]; selected: string;
 }
-export interface PageDocument { state: LocalState; page: string; stationCatalog?: boolean }
+export interface PageDocument { state: LocalState; page: string; rail?: RailApplication }
 export interface LocalApk {
   initial: string;
   render(id: string, nonce: string): PageDocument;
@@ -27,6 +28,22 @@ function launcher(application?: ApkXmlNode): string {
 function webPriority(file: string): number {
   if (/^(assets\/)?(?:public|www)\/index\.html?$/i.test(file)) { return 0; }
   return /(?:^|\/)index\.html?$/i.test(file) ? 1 : 2;
+}
+
+async function readRailService(apk: ApkArchive, nested: ApkArchive, app: Buffer, signal?: AbortSignal): Promise<RailApplication> {
+  if (process.platform !== 'linux' || process.arch !== 'x64') {
+    return { unavailable: '行程服务需要 Linux x64 扩展宿主。Windows 可在已有的 WSL 工作区中使用。' };
+  }
+  if (!nested.size('ticket_plan_mobile/runtime.pyc')) { return { unavailable: '此版本没有可识别的行程服务入口。' }; }
+  try {
+    const build = JSON.parse((await apk.read('assets/chaquopy/build.json', 256 * 1024, signal)).toString('utf8'));
+    if (build?.python_version !== '3.13') { return { unavailable: '此版本的行程服务与内置 Python 3.13 不兼容。' }; }
+    const requirements = await apk.read('assets/chaquopy/requirements-common.imy', 3 * mib, signal);
+    return { app, requirements, timetable: !!nested.size('ticket_plan_mobile/bootstrap/output_gtfs.zip') };
+  } catch {
+    aborted(signal);
+    return { unavailable: '无法读取 APK 中的 Python 依赖或构建信息。' };
+  }
 }
 
 async function readWeb(archive: ApkArchive, nested: boolean, signal?: AbortSignal) {
@@ -78,13 +95,19 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
     let web = await readWeb(apk, false, signal);
     const bundled = 'assets/chaquopy/app.imy';
     const bundleSize = apk.size(bundled);
-    let inPythonBundle = false;
+    let rail: RailApplication | undefined;
     if ((!web.pages.length || webPriority(web.pages[0].label) > 1) && bundleSize) {
       if (bundleSize <= 8 * mib) {
         try {
-          nested = await ApkArchive.open(await apk.read(bundled, 8 * mib, signal), signal);
+          const bytes = await apk.read(bundled, 8 * mib, signal);
+          nested = await ApkArchive.open(bytes, signal);
           const candidate = await readWeb(nested, true, signal);
-          if (candidate.pages.length) { web = candidate; inPythonBundle = true; }
+          if (candidate.pages.length) {
+            web = candidate;
+            if (pkg === 'com.ticketplan.rail' && web.files.get('app.js')?.includes('/api/live/catalog')) {
+              rail = await readRailService(apk, nested, bytes, signal);
+            }
+          }
         } catch { aborted(signal); notes.push('内嵌应用资源包无法读取。'); }
       } else { notes.push('内嵌应用资源包超过 8 MiB 的轻量读取上限。'); }
     }
@@ -111,18 +134,26 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
     else { pages.push(...web.pages); }
     const initial = pages[0]?.id ?? '';
     const webBuilder = web.pages.length ? (await import('./apk-web')).buildApkWebPage : undefined;
-    const stationSetup = inPythonBundle && pkg === 'com.ticketplan.rail' && web.files.get('app.js')?.includes('/api/live/catalog')
-      ? (await import('./rail-catalog')).installStationCatalog : undefined;
+    const setup = rail ? (await import('./rail-bridge')).installRailBridge : undefined;
     return { initial, render(id, nonce) {
       if (id && !pages.some(page => page.id === id)) { throw new Error('选中的 APK 资源不存在。'); }
       const kind = id.startsWith('web:') ? 'web' : id.startsWith('layout:') ? 'layout' : 'info';
-      const setup = id === 'web:index.html' ? stationSetup : undefined;
+      const service = id === 'web:index.html' ? rail : undefined;
       let detail = info, page = '';
       try {
         if (kind === 'web') {
-          detail = setup ? '可搜索和选择车站。行程规划需要应用内的 Python 服务。'
+          detail = service ? ('unavailable' in service ? service.unavailable : '使用 APK 内的 Python 服务，通过宿主机查询 12306。')
             : '包内网页脚本自动运行，可通过宿主机联网。';
-          page = webBuilder!(id.slice(4), web.files, nonce, setup);
+          const parameters: string[] = [];
+          if (service) {
+            parameters.push('unavailable' in service ? '' : meta.version || 'preview');
+            const guide = 'train-prefix-guide.html';
+            if (web.files.has(guide)) {
+              try { parameters.push(webBuilder!(guide, web.files, nonce)); }
+              catch { /* Keep the planner available if its optional guide is malformed. */ }
+            }
+          }
+          page = webBuilder!(id.slice(4), web.files, nonce, service ? setup : undefined, parameters);
         } else if (kind === 'layout') {
           detail = '按 APK 内的 XML 近似呈现布局。控件事件、业务数据和运行时生成的界面需要 Android 环境。';
           page = buildApkLayout(layouts.get(id.slice(7))!, table, nonce);
@@ -131,7 +162,7 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
         return { state: { ...meta, kind: 'info', detail: '此资源无法呈现。' + (error instanceof Error ? error.message : String(error)),
           pages, selected: id }, page: '' };
       }
-      return { state: { ...meta, kind, detail: [detail, ...notes].join(' '), pages, selected: id }, page, stationCatalog: !!setup };
+      return { state: { ...meta, kind, detail: [detail, ...notes].join(' '), pages, selected: id }, page, rail: service };
     } };
   } finally { nested?.close(); apk.close(); }
 }

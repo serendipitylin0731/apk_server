@@ -22,13 +22,14 @@
   const heading = $('empty').querySelector('h2'), description = $('empty').querySelector('p');
   const initialHeading = heading.textContent, initialDescription = description.textContent;
   select.addEventListener('change', () => send('localPage', { id: select.value }));
-  let stationFrame;
+  let appFrame;
   function clearDocument() {
+    appFrame?.port.close();
+    appFrame = undefined;
     content.replaceChildren();
-    stationFrame = undefined;
   }
   function updateDetail() {
-    $('local-detail').textContent = [stationFrame?.notice, $('local-detail').dataset.description].filter(Boolean).join(' ');
+    $('local-detail').textContent = [appFrame?.notice, $('local-detail').dataset.description].filter(Boolean).join(' ');
   }
   function updateResource(data) {
     const item = data.local;
@@ -71,24 +72,33 @@
     frame.referrerPolicy = 'no-referrer';
     // Let packaged submit handlers run. Both CSPs block form navigation.
     frame.setAttribute('sandbox', data.scripts ? 'allow-scripts allow-forms' : '');
-    if (data.catalogId !== undefined) {
-      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
-      stationFrame = { id: data.catalogId, frame, loaded, notice: '正在加载车站目录…' };
+    if (Number.isSafeInteger(data.serviceId)) {
+      const { port1, port2 } = new MessageChannel();
+      const session = appFrame = { id: data.serviceId, port: port1, pending: new Set(), notice: '正在加载车站目录…' };
+      port1.onmessage = event => {
+        if (session !== appFrame || !event.data || typeof event.data !== 'object') return;
+        if (event.data.type === 'background') {
+          const { phase, count } = event.data;
+          if (['start', 'complete', 'failed', 'cancel'].includes(phase) && Number.isSafeInteger(count)) {
+            send('backgroundSearch', { serviceId: session.id, phase, count });
+          }
+          return;
+        }
+        const { id, method, path, body, localUI } = event.data;
+        if (!Number.isSafeInteger(id) || id <= 0 || session.pending.has(id) || session.pending.size >= 8 ||
+            !['GET', 'POST'].includes(method) || typeof path !== 'string' || path.length > 600 ||
+            typeof body !== 'string' || body.length > 65536 || typeof localUI !== 'boolean') return;
+        session.pending.add(id);
+        send('serviceRequest', { serviceId: session.id, id, method, path, body, localUI });
+      };
+      frame.addEventListener('load', () => {
+        // Only this opaque document gets the port. Never forward VS Code messages.
+        if (session === appFrame) frame.contentWindow.postMessage({ type: 'apkPreview.service' }, '*', [port2]);
+      }, { once: true });
     }
     updateDetail();
     frame.srcdoc = data.page;
     content.appendChild(frame);
-  }
-  async function deliverCatalog(data) {
-    const target = stationFrame;
-    if (!target || target.id !== data.catalogId) return;
-    await target.loaded;
-    if (target !== stationFrame) return;
-    target.notice = data.notice;
-    updateDetail();
-    // The isolated frame has an opaque origin. Only send public station data
-    // to the exact frame that requested it, never forward VS Code messages.
-    target.frame.contentWindow.postMessage({ type: 'apkPreview.stations', catalog: data.catalog, error: data.error }, '*');
   }
   window.addEventListener('message', event => {
     // VS Code's webview shell forwards messages from the webview's own origin.
@@ -127,8 +137,10 @@
       else { $('progress').removeAttribute('value'); $('transferred').textContent = data.transfer ? `${size(data.transfer.received)} · 总大小未知` : ''; }
     } else if (data.type === 'localDocument') {
       showDocument(data);
-    } else if (data.type === 'stationCatalog') {
-      void deliverCatalog(data);
+    } else if (data.type === 'serviceReply' && appFrame && appFrame.id === data.serviceId && appFrame.pending.delete(data.id)) {
+      appFrame.notice = data.notice;
+      updateDetail();
+      appFrame.port.postMessage({ id: data.id, status: data.status, body: data.body });
     }
   });
   send('ready');

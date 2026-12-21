@@ -11,6 +11,13 @@ function page(html: string, assets: Record<string, string | Buffer> = {}): strin
   return buildApkWebPage('views/index.html', files, nonce);
 }
 
+test('application setup arguments cannot break out of the nonced script', () => {
+  const files = new Map([['index.html', Buffer.from('<body>page</body>')]]);
+  const html = buildApkWebPage('index.html', files, nonce, () => {}, ['</ScRiPt><script>fake()</script>']);
+  assert.equal(elements(html).filter(el => el.tagName === 'script').length, 1);
+  assert.doesNotMatch(html, /<script>fake/);
+});
+
 function elements(html: string): Tree.Element[] {
   const queue = [...parse(html).childNodes], result: Tree.Element[] = [];
   while (queue.length) {

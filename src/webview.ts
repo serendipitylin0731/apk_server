@@ -20,7 +20,7 @@ export function webviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri, n
 <section class="preview"><div class="toolbar"><div class="segmented" role="group" aria-label="设备模式"><button id="phone" aria-pressed="true">▯ 手机竖屏</button><button id="tablet" aria-pressed="false">▭ 平板横屏</button></div><span id="status" role="status">等待加载</span><button id="expand-preview" aria-expanded="false" aria-controls="viewport" hidden>放大预览</button></div>
 <div id="error" class="error" role="alert" hidden></div><div id="local-tools" hidden>
 <label>页面 <select id="local-page"></select></label></div>
-<div id="viewport"><div id="empty"><div class="empty-device" aria-hidden="true"><span>▶</span></div><h2>预览 APK 资源</h2><p>加载后，包内网页脚本会自动运行，可使用宿主机网络。</p></div>
+<div id="viewport"><div id="empty"><div class="empty-device" aria-hidden="true"><span>▶</span></div><h2>预览 APK 资源</h2><p>只加载来源可信的 APK。包内网页脚本和支持的应用服务会自动运行，并可通过宿主机联网。</p></div>
 <div id="device" class="phone" hidden><div id="local-content"></div><div class="device-label" id="app-info"></div></div></div>
 <p id="local-detail" hidden></p>
 </section></main><script nonce="${nonce}" src="${asset('preview.js')}"></script></body></html>`;

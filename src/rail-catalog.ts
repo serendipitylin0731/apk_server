@@ -1,9 +1,8 @@
 import * as fs from 'node:fs/promises';
-import https from 'node:https';
+import { downloadRail, stationUrl } from './rail-network';
 import * as path from 'node:path';
 import { atomicJson, locked } from './io';
 
-const stationUrl = 'https://kyfw.12306.cn/otn/resources/js/framework/station_name.js';
 const maxBytes = 1024 * 1024;
 
 interface Station { name: string; code: string; pinyin: string; initials: string }
@@ -43,38 +42,12 @@ export function parseStationCatalog(source: string) {
   return { cities, city_count: cities.length, station_count: records.length };
 }
 
-async function download(signal: AbortSignal): Promise<string> {
-  // This request has a fixed destination and no user-supplied headers, URLs
-  // or cookies. Use the extension host's proxy settings for this agent alone.
-  const options = { keepAlive: false, proxyEnv: process.env };
-  const agent = process.env.https_proxy || process.env.HTTPS_PROXY ? new https.Agent(options) : undefined;
-  try {
-    const response = await new Promise<import('node:http').IncomingMessage>((resolve, reject) => {
-      https.get(new URL(stationUrl), { agent, signal, headers: { 'Accept-Encoding': 'identity' } }, resolve).on('error', reject);
-    });
-    if (response.statusCode !== 200) {
-      response.destroy();
-      throw new Error('车站目录请求失败。');
-    }
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of response) {
-      size += chunk.length;
-      if (size > maxBytes) { throw new Error('车站目录过大。'); }
-      chunks.push(chunk);
-    }
-    return Buffer.concat(chunks).toString('utf8');
-  } finally {
-    agent?.destroy();
-  }
-}
-
 async function readCached(file: string) {
   try {
     const stat = await fs.lstat(file);
     if (!stat.isFile() || stat.size > 2 * maxBytes) { return; }
     const source: unknown = JSON.parse(await fs.readFile(file, 'utf8'));
-    if (typeof source === 'string') { return parseStationCatalog(source); }
+    if (typeof source === 'string') { return { catalog: parseStationCatalog(source), source }; }
   } catch { /* Missing or malformed cache entries are replaced on success. */ }
 }
 
@@ -84,41 +57,19 @@ export async function loadStationCatalog(root: string, refresh: boolean, signal:
   return locked(file + '.lock', deadline, async () => {
     const cached = await readCached(file);
     deadline.throwIfAborted();
-    if (cached && !refresh) { return { catalog: cached, notice: '' }; }
+    if (cached && !refresh) { return { ...cached, notice: '' }; }
     try {
-      const source = await download(deadline);
+      const download = await downloadRail(stationUrl, undefined, deadline);
+      if (download.status !== 200) { throw new Error('车站目录请求失败。'); }
+      const source = download.body.toString('utf8');
       const catalog = parseStationCatalog(source);
       deadline.throwIfAborted();
       await atomicJson(file, source).catch(() => undefined);
-      return { catalog, notice: '' };
+      return { source, catalog, notice: '' };
     } catch (error) {
       signal.throwIfAborted();
-      if (cached) { return { catalog: cached, notice: '车站目录更新失败，正在使用上次缓存。' }; }
+      if (cached) { return { ...cached, notice: '车站目录更新失败，正在使用上次缓存。' }; }
       throw error;
     }
   });
-}
-
-// Serialized into this application's sandbox before its own scripts run.
-// The host only pushes public station data, with no privileged request channel.
-export function installStationCatalog(): void {
-  const fetchFromPage = window.fetch.bind(window);
-  const stations = new Promise<{ catalog?: unknown; error?: string }>(resolve => {
-    const receive = (event: MessageEvent) => {
-      if (event.source !== window.parent || event.data?.type !== 'apkPreview.stations') { return; }
-      window.removeEventListener('message', receive);
-      resolve(event.data);
-    };
-    window.addEventListener('message', receive);
-  });
-  window.fetch = async (input, init) => {
-    if (typeof input !== 'string' || !input.startsWith('/api/')) { return fetchFromPage(input, init); }
-    const route = input.split(/[?#]/, 1)[0];
-    if (route === '/api/live/catalog' && (init?.method ?? 'GET').toUpperCase() === 'GET') {
-      const result = await stations;
-      if (result.catalog) { return Response.json(result.catalog); }
-      return Response.json({ error: result.error }, { status: 503 });
-    }
-    return Response.json({ error: '行程规划需要应用内的 Python 服务，本地预览支持选择车站。' }, { status: 503 });
-  };
 }

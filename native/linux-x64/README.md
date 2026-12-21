@@ -1,33 +1,34 @@
-# Linux native dump protection
+# Linux service isolation
 
-This MIT-licensed library is supplied with the extension. It calls
-`prctl(PR_SET_DUMPABLE, 0)` before a managed native tool starts and prevents the
-tool from re-enabling that flag through `prctl`. It applies only to children
-started with the extension's private environment; it does not change system
-core settings, WSL configuration or other applications.
+The Linux x64 build combines `no-crash-dump.c` and `service-sandbox.c` into
+`dist/python/guard.so`. The extension passes the library to its own CPython
+child through an inherited file descriptor. It does not modify system core
+settings, WSL swap, other processes or the shell environment.
 
-This matters on WSL: piped kernel core handlers ignore `ulimit -c 0` and can
-write large process dumps into the Windows C drive, even when the emulator and
-workspace are on another drive.
+The library disables core dumps in its constructor. This also protects WSL
+hosts with a piped core handler. Before the bootstrap reads any APK payload
+it checks dump protection, sets resource limits and enters Landlock and seccomp
+restrictions. A failed isolation check stops the worker. Only the runtime
+library and the private session directory are readable. The worker can create
+files only under its session directory, cannot launch processes or create
+sockets and exits when its parent dies. The extension mediates specific data
+requests and removes the session directory after exit.
 
-The prebuilt x86-64 library is checked by SHA-256 before it is copied to the
-extension's private Android state directory. Its required glibc versions are 2.2.5 and 2.3.4, below the Android
-SDK's supported Linux baseline. Users do not need a compiler. To rebuild as a
-maintainer, compile to a temporary file, atomically rename it, and update the
-checksum in `src/linux-guard.ts`:
+## Building
 
-```sh
-cc -shared -fPIC -Os -s -fno-ident -fno-stack-protector \
-  -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--build-id=none \
-  -o native/linux-x64/libapk-preview-nodump.so.new native/linux-x64/no-crash-dump.c
-mv native/linux-x64/libapk-preview-nodump.so.new native/linux-x64/libapk-preview-nodump.so
-sha256sum native/linux-x64/libapk-preview-nodump.so
-```
+Linux release builds use Python 3.11 or later, a C compiler and Linux headers
+with Landlock ABI 3. Run `npm run compile` to build TypeScript and the packaged
+interpreter. The builder verifies the pinned Python distribution and notice
+archive before use. Set `APK_PREVIEW_BUILD_CACHE` to reuse verified downloads
+across source trees. Only the builder needs these tools.
 
-The native regression first checks that dumping is disabled, attempts to
-re-enable it, checks again, execs itself and repeats those checks. Only then
-does it raise a fatal signal. An unloaded guard exits without raising the
-signal, so the regression cannot deliberately create an unprotected dump.
+`npm run package` verifies the VSIX entry, executable permissions, isolated
+interpreter and an offline application fixture from the unpacked installer.
+The prebuilt `libapk-preview-nodump.so` in this directory is for maintainer
+test processes. It is not shipped separately.
 
-References: [Linux dumpability](https://man7.org/linux/man-pages/man2/PR_SET_DUMPABLE.2const.html),
-[piped core handlers](https://man7.org/linux/man-pages/man5/core.5.html).
+[Linux dumpability](https://man7.org/linux/man-pages/man2/PR_SET_DUMPABLE.2const.html)
+and [piped core handlers](https://man7.org/linux/man-pages/man5/core.5.html)
+describe the core dump behavior. The kernel documentation covers
+[Landlock](https://docs.kernel.org/userspace-api/landlock.html) and
+[seccomp](https://docs.kernel.org/userspace-api/seccomp_filter.html).

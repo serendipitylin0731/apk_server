@@ -3,15 +3,22 @@ const { createWriteStream } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
+const { execFileSync } = require('node:child_process');
 const { pipeline } = require('node:stream/promises');
 const yauzl = require('yauzl');
+const { supported } = require('./build-runtime.cjs');
 
-const extensionModules = ['extension', 'local-apk', 'apk-archive', 'apk-layout', 'apk-resources', 'apk-web', 'rail-catalog', 'cache', 'io', 'types', 'webview', 'zip'];
+const extensionModules = ['extension', 'local-apk', 'apk-archive', 'apk-layout', 'apk-resources', 'apk-web',
+  'rail-bridge', 'rail-catalog', 'rail-network', 'python-service', 'cache', 'io', 'types', 'webview', 'zip'];
 const mediaFiles = ['media/preview.js', 'media/preview.css', 'media/icon.png'];
 const runtimeDependencies = ['@xmldom/xmldom', 'parse5', 'yauzl'];
 const required = ['extension.vsixmanifest', '[Content_Types].xml', 'extension/package.json', 'extension/readme.md',
   'extension/changelog.md', 'extension/license.txt', ...mediaFiles.map(file => 'extension/' + file),
   ...extensionModules.map(name => 'extension/dist/' + name + '.js')];
+const python = 'extension/dist/python/';
+const executable = python + 'bin/python3.13';
+const runtimeFiles = ['guard.so', 'worker.py', 'lib/python313.zip', 'LICENSE.txt', 'NOTICES.txt', 'SOURCE.txt'].map(file => python + file);
+const nativeModule = /^extension\/dist\/python\/lib\/python3\.13\/lib-dynload\/[a-z0-9_]+\.cpython-313-x86_64-linux-gnu\.so$/;
 
 function vendorFile(name) {
   const prefix = 'extension/dist/node_modules/';
@@ -25,7 +32,7 @@ function vendorFile(name) {
 }
 
 async function unpack(file, directory) {
-  const allowed = new Set(required);
+  const allowed = new Set([...required, executable, ...runtimeFiles]);
   const seen = new Set();
   const zip = await yauzl.openPromise(file, { lazyEntries: true, autoClose: false, strictFileNames: true });
   let bytes = 0;
@@ -34,21 +41,47 @@ async function unpack(file, directory) {
     for await (const entry of zip.eachEntry()) {
       const name = entry.fileName, canonical = name.toLowerCase();
       if (name.split('/').some(part => !part || part === '.' || part === '..') || name.includes('\\') ||
-          (!allowed.has(name) && !(canonical === 'extension/license.txt') && !vendorFile(name)) || seen.has(canonical)) {
+          (!allowed.has(name) && canonical !== 'extension/license.txt' && !nativeModule.test(name) && !vendorFile(name)) || seen.has(canonical)) {
         throw new Error(`VSIX 包含非预期条目：${name}`);
       }
-      if (((entry.externalFileAttributes >>> 28) === 10) || entry.uncompressedSize === 0 || (bytes += entry.uncompressedSize) > 16 * 1024 ** 2) {
+      if (((entry.externalFileAttributes >>> 28) === 10) || entry.uncompressedSize === 0 || (bytes += entry.uncompressedSize) > 56 * 1024 ** 2) {
         throw new Error(`VSIX 资源无效或超出大小预算：${name}`);
       }
+      if (name === executable && !(entry.externalFileAttributes >>> 16 & 0o100)) throw new Error('内置 Python 缺少执行权限。');
       seen.add(canonical);
       const dest = path.join(directory, name);
       await fs.mkdir(path.dirname(dest), { recursive: true });
-      await pipeline(await zip.openReadStreamPromise(entry), createWriteStream(dest, { flags: 'wx' }));
+      await pipeline(await zip.openReadStreamPromise(entry), createWriteStream(dest, { flags: 'wx', mode: name === executable ? 0o700 : 0o600 }));
     }
   } finally { zip.close(); }
-  for (const name of required) {
+  const hasPython = supported || [...seen].some(name => name.startsWith(python));
+  for (const name of hasPython ? [...required, executable, ...runtimeFiles] : required) {
     if (!seen.has(name.toLowerCase())) throw new Error(`安装包缺少文件：${name}`);
   }
+}
+
+async function verifyPython(directory, standalone) {
+  const runtime = path.join(directory, python);
+  const guard = await fs.open(path.join(runtime, 'guard.so'), 'r');
+  let bundle;
+  try {
+    const options = { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe', guard.fd],
+      env: { LD_PRELOAD: '/proc/self/fd/3', LC_ALL: 'C.UTF-8', TMPDIR: directory, MALLOC_ARENA_MAX: '2' }, timeout: 15_000 };
+    const run = (...args) => JSON.parse(execFileSync(path.join(directory, executable), ['-I', '-S', '-B', ...args], options));
+    const selfTest = run(path.join(runtime, 'worker.py'), '--check');
+    if (selfTest.type !== 'isolated' || !selfTest.python.startsWith('3.13.')) throw new Error('内置 Python 隔离自检失败。');
+    const fixture = run(path.join(__dirname, 'python', 'fixture.py'));
+    bundle = { app: Buffer.from(fixture.app, 'base64'), requirements: Buffer.from(fixture.requirements, 'base64') };
+  } finally { await guard.close(); }
+  const { PythonService } = standalone('./python-service');
+  const service = new PythonService(runtime, bundle, async url => {
+    if (url !== 'https://kyfw.12306.cn/otn/leftTicket/init') throw new Error('意外的测试地址。');
+    return { status: 200, headers: [['content-type', 'text/plain']], body: Buffer.from('transport-ok') };
+  });
+  try {
+    const reply = await service.request({ method: 'POST', path: '/api/live/estimate', body: '{"test":"验证"}', localUI: true });
+    if (reply.status !== 200 || JSON.parse(reply.body).test !== '验证') throw new Error('VSIX 内置服务请求回归失败。');
+  } finally { await service.close(); }
 }
 
 async function verify(file) {
@@ -92,7 +125,8 @@ async function verify(file) {
     if (manifest.getElementsByTagName('Icon')[0]?.textContent !== iconPath || !Array.from(manifest.getElementsByTagName('Asset')).some(asset => asset.getAttribute('Type') === 'Microsoft.VisualStudio.Services.Icons.Default' && asset.getAttribute('Path') === iconPath)) {
       throw new Error('VSIX 未声明插件显示图标。');
     }
-    console.log('VSIX 校验通过：轻量预览入口、页面、图标和独立运行依赖齐全。');
+    if (supported) await verifyPython(directory, standalone);
+    console.log('VSIX 入口、页面、图标及运行依赖校验通过。' + (supported ? '内置 Python 隔离和请求测试通过。' : ''));
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 }
 module.exports = { verify, extensionModules, mediaFiles, runtimeDependencies };

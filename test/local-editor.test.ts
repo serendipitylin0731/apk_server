@@ -11,9 +11,9 @@ import type { LocalState } from '../src/local-apk';
 import { zip } from './helpers';
 
 interface State { type: 'state'; engine: string; ready: boolean; mode: string; local?: LocalState; source?: {name: string}; error?: string }
-interface Document { type: 'localDocument'; page: string; scripts: boolean; catalogId?: number }
-interface Catalog { type: 'stationCatalog'; catalogId: number; catalog?: {station_count: number}; error?: string }
-type Message = State | Document | Catalog | { type: 'progress' };
+interface Document { type: 'localDocument'; page: string; scripts: boolean; serviceId?: number }
+interface Reply { type: 'serviceReply'; serviceId: number; id: number; status: number; body: string }
+type Message = State | Document | Reply | { type: 'progress' };
 const file = (fsPath: string) => ({ fsPath, path: fsPath, scheme: 'file', toString: () => pathToFileURL(fsPath).href });
 
 test('custom editor starts scripts on load and APK changes, preserves orientation and scopes station responses to one page', async t => {
@@ -117,7 +117,7 @@ test('custom editor starts scripts on load and APK changes, preserves orientatio
     const home = await next('localDocument', d => d.page.includes('Nested home'), { command: 'load' });
     assert.equal(home.scripts, true);
     assert.match(home.page, /packaged script/);
-    assert.equal(home.catalogId, undefined);
+    assert.equal(home.serviceId, undefined);
     const loaded = await next('state', s => s.ready && s.local?.title === 'First');
     const { openLocalApk } = require('../src/local-apk') as typeof import('../src/local-apk');
     const parsed = t.mock.method(require('../src/local-apk') as typeof import('../src/local-apk'), 'openLocalApk', openLocalApk);
@@ -138,18 +138,21 @@ test('custom editor starts scripts on load and APK changes, preserves orientatio
 
     const catalogModule = require('../src/rail-catalog') as typeof import('../src/rail-catalog');
     const respond: typeof catalogModule.loadStationCatalog = async () => ({
-      catalog: catalogModule.parseStationCatalog("var station_names='@bjn|北京南|VNP|beijingnan|bjn|1|0357|北京|||';"), notice: ''
+      catalog: catalogModule.parseStationCatalog("var station_names='@bjn|北京南|VNP|beijingnan|bjn|1|0357|北京|||';"), source: '', notice: ''
     });
     const getCatalog = t.mock.method(catalogModule, 'loadStationCatalog', respond);
     const picker = await next('localDocument', d => d.page.includes('Station picker'), { command: 'choose' });
-    assert.ok(picker.catalogId);
-    assert.match(picker.page, /apkPreview\.stations/);
-    assert.ok(picker.page.indexOf('apkPreview.stations') < picker.page.indexOf('fetch("/api/live/catalog")'));
-    const catalog = await next('stationCatalog', m => m.catalogId === picker.catalogId);
-    assert.equal(catalog.catalog?.station_count, 1);
+    assert.ok(picker.serviceId);
+    assert.match(picker.page, /apkPreview\.service/);
+    assert.ok(picker.page.indexOf('apkPreview.service') < picker.page.indexOf('fetch("/api/live/catalog")'));
+    const request = { command: 'serviceRequest', serviceId: picker.serviceId, id: 1, method: 'GET',
+      path: '/api/live/catalog', body: '', localUI: false };
+    const catalog = await next('serviceReply', m => m.serviceId === picker.serviceId, request);
+    assert.equal(catalog.status, 200);
+    assert.equal(JSON.parse(catalog.body).station_count, 1);
     const railHelp = await next('localDocument', d => d.page.includes('Rail help'), { command: 'localPage', id: 'web:help.html' });
-    assert.equal(railHelp.catalogId, undefined);
-    assert.doesNotMatch(railHelp.page, /apkPreview.stations/);
+    assert.equal(railHelp.serviceId, undefined);
+    assert.doesNotMatch(railHelp.page, /apkPreview.service/);
     assert.equal(getCatalog.mock.callCount(), 1);
 
     let finish!: () => void;
@@ -159,12 +162,15 @@ test('custom editor starts scripts on load and APK changes, preserves orientatio
       throw new Error('late response');
     });
     const back = await next('localDocument', d => d.page.includes('Station picker'), { command: 'localPage', id: 'web:index.html' });
-    assert.notEqual(back.catalogId, picker.catalogId);
+    assert.notEqual(back.serviceId, picker.serviceId);
+    receive(request); // prior frame no longer owns the service
+    assert.equal(getCatalog.mock.callCount(), 1);
+    receive({ ...request, serviceId: back.serviceId });
     const info = await next('state', s => s.ready && s.local?.kind === 'info', { command: 'choose' });
     assert.equal(getCatalog.mock.calls[1].arguments[2].aborted, true);
     finish();
     await sleep(0);
-    assert.equal(messages.filter(m => m.type === 'stationCatalog').length, 1);
+    assert.equal(messages.filter(m => m.type === 'serviceReply').length, 1);
     assert.equal(info.local?.packageName, 'example.local');
     assert.equal(info.local?.title, 'Native');
     assert.match(info.local!.detail, /arm64-v8a/);

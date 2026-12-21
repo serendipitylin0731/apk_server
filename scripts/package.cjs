@@ -4,6 +4,7 @@ const { createRequire } = require('node:module');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { extensionModules, mediaFiles, runtimeDependencies, verify } = require('./verify-package.cjs');
+const { supported } = require('./build-runtime.cjs');
 
 const root = path.resolve(__dirname, '..');
 const manifest = require('../package.json');
@@ -56,6 +57,7 @@ async function main() {
     const files = ['README.md', 'CHANGELOG.md', 'LICENSE', '.vscodeignore',
       ...mediaFiles, ...extensionModules.map(name => 'dist/' + name + '.js')];
     for (const file of files) fs.copyFileSync(path.join(root, file), path.join(stage, file));
+    if (supported) fs.cpSync(path.join(root, 'dist/python'), path.join(stage, 'dist/python'), { recursive: true });
     for (const name of runtimeDependencies) vendor(name, root, path.join(stage, 'dist', 'node_modules', name));
     const published = { ...manifest };
     delete published.scripts;

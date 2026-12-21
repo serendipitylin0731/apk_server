@@ -158,7 +158,8 @@ function svgImage(data: Buffer): { bytes: Buffer; size: [number, number] } | und
 }
 
 /** The optional setup function comes from the extension, never from the APK. */
-export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer>, nonce: string, setup?: () => void): string {
+export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer>, nonce: string,
+  setup?: () => void, parameters: string[] = []): string {
   if (!/^[A-Za-z0-9+/_=-]{1,128}$/.test(nonce)) { throw new Error('无效的预览页面令牌。'); }
   const source = files.get(entry);
   if (!source) { throw new Error('找不到所选网页。'); }
@@ -334,7 +335,10 @@ export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer
       // URL and the opaque frame rejects navigation with a SecurityError.
       write('<meta charset="utf-8">' + meta(policy) + meta(authorized) + '<base href="about:srcdoc">' +
         '<meta name="viewport" content="width=device-width,initial-scale=1">');
-      if (setup) { write('<script nonce="' + nonce + '">(' + setup.toString() + ')();</script>'); }
+      if (setup) {
+        const args = JSON.stringify(parameters).replace(/</g, '\\u003c');
+        write('<script nonce="' + nonce + '">(' + setup.toString() + ')(...' + args + ');</script>');
+      }
     }
     if (voidTags.has(tag)) { return; }
     for (const child of node.childNodes) { render(child, base, depth + 1); }

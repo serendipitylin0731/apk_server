@@ -17,6 +17,8 @@ dist/{android,display-stream,emulator-display,keyboard,linux-guard,process,provi
 **/*.vsix
 **/*.vsix.sha256
 **/*.{so,exe,dll,node,dylib,jar,img,proto}
+!dist/python/guard.so
+!dist/python/lib/python3.13/lib-dynload/*.so
 tsconfig*.json
 package-lock.json
 AGENTS.md

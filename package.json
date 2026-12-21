@@ -2,8 +2,8 @@
   "name": "apk-preview",
   "displayName": "APK Preview",
   "icon": "media/icon.png",
-  "description": "在 VS Code 本地拆包预览 APK 的网页和布局，支持手机 / 平板和最近使用缓存。",
-  "version": "1.1.0",
+  "description": "在 VS Code 预览 APK 内的网页和布局，支持手机与平板切换、最近使用缓存，以及「轨迹」的本地行程规划。",
+  "version": "1.2.0",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {
@@ -77,12 +77,12 @@
     }
   },
   "scripts": {
-    "compile": "tsc -p tsconfig.json",
+    "compile": "tsc -p tsconfig.json && node scripts/build-runtime.cjs",
     "watch": "tsc -p tsconfig.json --watch",
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "tsc -p tsconfig.test.json && node .test-out/test/run.js",
     "vscode:prepublish": "npm run compile",
-    "package": "tsc -p tsconfig.json && node scripts/package.cjs",
+    "package": "tsc -p tsconfig.json && node scripts/build-runtime.cjs && node scripts/package.cjs",
     "release:version": "node scripts/version.cjs"
   },
   "dependencies": {

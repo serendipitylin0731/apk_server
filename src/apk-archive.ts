@@ -39,7 +39,8 @@ export class ApkArchive {
           if ((type === 0 || type === 8) && name.length <= 1024 && !/[\\\u0000-\u001f]/.test(name) && !name.split('/').some(part => !part || part === '.' || part === '..')) {
             const abi = /^lib\/([\w-]{1,40})\/[^/]+\.so$/.exec(name)?.[1];
             if (abi) { archive.abis.add(abi); }
-            if (/^(?:AndroidManifest\.xml|resources\.arsc|assets\/chaquopy\/app\.imy)$/.test(name)
+            if (/^(?:AndroidManifest\.xml|resources\.arsc|assets\/chaquopy\/(?:app\.imy|requirements-common\.imy|build\.json)|ticket_plan_mobile\/runtime\.pyc)$/.test(name)
+              || name === 'ticket_plan_mobile/bootstrap/output_gtfs.zip'
               || /\.(?:xml|html?|css|js|mjs|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf)$/i.test(name)) {
               if (archive.files.has(name)) { finish(new Error('安装包包含重复的资源路径。')); return; }
               archive.files.set(name, item);

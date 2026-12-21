@@ -4,7 +4,7 @@ import * as fs from 'node:fs/promises';
 import https from 'node:https';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { installStationCatalog, loadStationCatalog, parseStationCatalog } from '../src/rail-catalog';
+import { loadStationCatalog, parseStationCatalog } from '../src/rail-catalog';
 import { mockHttp, type HttpFixture } from './helpers';
 
 const url = 'https://kyfw.12306.cn/otn/resources/js/framework/station_name.js';
@@ -52,30 +52,4 @@ test('station requests share a cache, reject redirection, and retain the last go
   controller.abort();
   await assert.rejects(read(true), { name: 'AbortError' });
   assert.deepEqual(calls, [url, url, url, url]);
-});
-
-test('catalog adapter handles the app-local endpoint and preserves ordinary Webview fetch calls', async t => {
-  const parent = {};
-  const target = new EventTarget();
-  const direct = t.mock.fn(async () => Response.json({ direct: true }));
-  const frame = Object.assign(target, { parent, fetch: direct as typeof fetch });
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: frame });
-  t.after(() => { Reflect.deleteProperty(globalThis, 'window'); });
-  installStationCatalog();
-  const pending = frame.fetch('/api/live/catalog');
-  const send = (source: object, catalog: object) => {
-    const event = Object.assign(new Event('message'), { source, data: { type: 'apkPreview.stations', catalog } });
-    frame.dispatchEvent(event);
-  };
-  send({}, { forged: true });
-  const catalog = parseStationCatalog(feed);
-  send(parent, catalog);
-  assert.deepEqual(await (await pending).json(), catalog);
-  assert.deepEqual(await (await frame.fetch('/api/live/catalog?later=1')).json(), catalog);
-  const unsupported = await frame.fetch('/api/live/jobs', { method: 'POST' });
-  assert.equal(unsupported.status, 503);
-  assert.equal(direct.mock.callCount(), 0);
-  const external = await frame.fetch('https://example.test/api/live/catalog');
-  assert.deepEqual(await external.json(), { direct: true });
-  assert.equal(direct.mock.callCount(), 1);
 });
