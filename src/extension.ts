@@ -5,6 +5,7 @@ import { ApkCache } from './cache';
 import type { LocalApk, PageDocument } from './local-apk';
 import { aborted, CacheEntry, cancelled, isCancelled, message, Mode, Progress, Source } from './types';
 import { webviewHtml } from './webview';
+import type { CanvasBridge } from './canvas-bridge';
 import type { RailBridge } from './rail-bridge';
 
 const viewType = 'apkPreview.editor';
@@ -33,6 +34,7 @@ function workspaceRoot(source: Source): string {
 }
 
 interface LoadedApk {
+  id: string;
   sha256: string;
   apk: LocalApk;
   // Only reuse the generated HTML in the Webview that owns its CSP nonce.
@@ -52,7 +54,7 @@ class Preview implements vscode.Disposable {
   private busy = false;
   private error?: string;
   private abort?: AbortController;
-  private service?: { id: number; bridge: RailBridge; searching: boolean };
+  private service?: { id: number; bridge: RailBridge | CanvasBridge; searching: boolean };
   private serviceSequence = 0;
   private lastNotification = 0;
   private serviceCleanup = Promise.resolve();
@@ -96,6 +98,11 @@ class Preview implements vscode.Disposable {
       // not retain parsed data for the rest of the VS Code session.
       this.idleCleanup = setTimeout(() => this.dispose(), 30_000);
       this.idleCleanup.unref();
+    });
+    panel.onDidChangeViewState(() => {
+      if (this.panel === panel && this.rendered?.canvas && this.service) {
+        void panel.webview.postMessage({ type: 'canvasVisibility', serviceId: this.service.id, visible: panel.visible });
+      }
     });
     panel.webview.onDidReceiveMessage((data: unknown) => {
       if (this.panel !== panel || !data || typeof data !== 'object' || !('command' in data)) { return; }
@@ -231,6 +238,8 @@ class Preview implements vscode.Disposable {
           reporter.report({ message: text, increment: Math.max(0, next - percent) }); percent = next;
         };
         try {
+          await this.serviceCleanup;
+          aborted(controller.signal);
           const entry = await cache.get(source, progress, controller.signal, force);
           aborted(controller.signal);
           if (!this.loaded || this.loaded.sha256 !== entry.sha256) {
@@ -238,7 +247,9 @@ class Preview implements vscode.Disposable {
             const { openLocalApk } = await import('./local-apk');
             const apk = await openLocalApk(cache.file(entry), entry.source.name, progress, controller.signal);
             aborted(controller.signal);
-            this.loaded = { sha256: entry.sha256, apk };
+            this.loaded = { id: entry.id, sha256: entry.sha256, apk };
+          } else {
+            this.loaded.id = entry.id;
           }
           this.rendered = this.render(this.loaded, this.loaded.apk.initial);
         } finally { subscription.dispose(); }
@@ -264,7 +275,13 @@ class Preview implements vscode.Disposable {
     if (!panel || !rendered || !root) { return; }
     this.stopService();
     const generation = this.serviceSequence;
-    if (rendered.rail && vscode.workspace.isTrusted) {
+    if (rendered.canvas && this.loaded && vscode.workspace.isTrusted) {
+      const { id, sha256 } = this.loaded;
+      const { CanvasBridge } = await import('./canvas-bridge');
+      await this.serviceCleanup;
+      if (this.serviceSequence !== generation || this.panel !== panel || this.rendered !== rendered) { return; }
+      this.service = { id: generation, bridge: new CanvasBridge(rendered.canvas, root, id, sha256), searching: false };
+    } else if (rendered.rail && vscode.workspace.isTrusted) {
       const { RailBridge } = await import('./rail-bridge');
       await this.serviceCleanup;
       if (this.serviceSequence !== generation || this.panel !== panel || this.rendered !== rendered) { return; }
@@ -272,7 +289,7 @@ class Preview implements vscode.Disposable {
       this.service = { id: generation, bridge: new RailBridge(rendered.rail, runtime, root, refresh), searching: false };
     }
     const sent = await panel.webview.postMessage({ type: 'localDocument', page: rendered.page,
-      scripts: rendered.state.kind === 'web', serviceId: this.service?.id });
+      scripts: rendered.state.kind === 'web' || !!rendered.canvas, canvas: !!rendered.canvas, visible: panel.visible, serviceId: this.service?.id });
     if (!sent && this.serviceSequence === generation) { this.stopService(); }
   }
 

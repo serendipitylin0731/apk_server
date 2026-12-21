@@ -1,0 +1,258 @@
+import { test, type TestContext } from 'node:test';
+import * as assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { ApkArchive } from '../src/apk-archive';
+import { ApkCache } from '../src/cache';
+import { CanvasBridge } from '../src/canvas-bridge';
+import { readDex, type CanvasDex } from '../src/canvas-dex';
+import { compileCanvas } from '../src/canvas-compiler';
+import { openLocalApk } from '../src/local-apk';
+import java = require('../src/canvas-java');
+import streams = require('../src/canvas-io');
+import { apk, zip } from './helpers';
+
+// Construct a small DEX reader fixture with empty callbacks. There is no
+// application bytecode, private APK, artwork or Android tooling in this test.
+const descriptors = ['V', 'Z', 'I', 'Landroid/app/Activity;', 'Landroid/view/View;',
+  'Lcom/cloudmeadow/game/MainActivity;', 'Lcom/cloudmeadow/game/MeadowView;',
+  'Landroid/os/Bundle;', 'Landroid/graphics/Canvas;', 'Landroid/view/MotionEvent;',
+  'Landroid/view/accessibility/AccessibilityNodeProvider;'];
+const names = ['<init>', 'onCreate', 'onResume', 'onPause', 'onBackPressed',
+  'onDraw', 'onTouchEvent', 'getAccessibilityNodeProvider'];
+const fixtureText = '</script><script>unexpected()</script>&';
+function fixtureDex(): Buffer {
+  const strings = [...descriptors, ...names, 'field', fixtureText];
+  const bytes = Buffer.alloc(4096);
+  const h = (p: number, value: number) => bytes.writeUInt16LE(value, p);
+  const w = (p: number, value: number) => bytes.writeUInt32LE(value, p);
+  bytes.write('dex\n035\x00');
+  w(36, 112); w(40, 0x12345678);
+  let pos = 112;
+  function table(header: number, count: number, size: number) {
+    const base = pos; pos += count * size;
+    w(header, count); w(header + 4, base);
+    return (index: number) => base + index * size;
+  }
+  const str = table(56, strings.length, 4), types = table(64, descriptors.length, 4);
+  const proto = table(72, 5, 12), field = table(80, 1, 8), method = table(88, names.length, 8);
+  const cls = table(96, 2, 32);
+  strings.forEach((value, i) => {
+    w(str(i), pos); bytes[pos++] = value.length; pos += bytes.write(value, pos) + 1;
+  });
+  descriptors.forEach((_, i) => w(types(i), i));
+  h(field(0), 5); h(field(0) + 2, 2); w(field(0) + 4, strings.indexOf('field'));
+  const align = () => { pos = (pos + 3) & ~3; };
+  for (const [i, [result, arg]] of [[0], [0, 7], [0, 8], [1, 9], [10]].entries()) {
+    w(proto(i) + 4, result);
+    if (arg) { align(); w(proto(i) + 8, pos); w(pos, 1); h(pos + 4, arg); pos += 6; }
+  }
+  const offsets: number[] = [];
+  for (const [i, signature] of [0, 1, 0, 0, 0, 2, 3, 4].entries()) {
+    h(method(i), i < 5 ? 5 : 6); h(method(i) + 2, signature);
+    w(method(i) + 4, i + descriptors.length);
+    align(); offsets.push(pos);
+    const inputs = signature >= 1 && signature <= 3 ? 2 : 1;
+    h(pos, inputs); h(pos + 2, inputs); w(pos + 12, 1); h(pos + 16, 14); pos += 18;
+  }
+  for (let i = 0; i < 2; i++) {
+    w(cls(i), 5 + i); w(cls(i) + 8, 3 + i); w(cls(i) + 24, pos);
+    const first = i ? 5 : 0, count = i ? 3 : 5;
+    pos += 3; bytes[pos++] = count;
+    for (let j = first; j < first + count; j++) {
+      bytes[pos++] = j === first ? first : 1; bytes[pos++] = 1;
+      bytes[pos++] = (offsets[j] & 127) | 128; bytes[pos++] = offsets[j] >>> 7;
+    }
+  }
+  w(32, pos);
+  return bytes.subarray(0, pos);
+}
+
+const assets = {
+  'assets/art/themes.tsv': 't', 'assets/art/skins.tsv': 's', 'assets/art/tile-digests.txt': 'd',
+  'assets/art/blackMask.png': 'm', 'assets/art/block_bg.png': 'b'
+};
+const manifest = `<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.cloudmeadow.game">
+<application android:label="Test"><activity android:name=".MainActivity"><intent-filter>
+<action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/>
+</intent-filter></activity></application></manifest>`;
+async function setup(t: TestContext) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-canvas-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const cache = new ApkCache(root);
+  async function source(name: string, body: Buffer) {
+    const localPath = path.join(root, name);
+    await fs.writeFile(localPath, body);
+    return { uri: pathToFileURL(localPath).href, localPath, name };
+  }
+  const input = await source('canvas.apk', zip({ ...assets, 'AndroidManifest.xml': manifest, 'classes.dex': fixtureDex() }));
+  const entry = await cache.get(input, () => {});
+  const local = await openLocalApk(cache.file(entry), input.name, () => {});
+  const document = local.render(local.initial, 'YWJjZA==');
+  return { root, cache, entry, input, local, document, source };
+}
+
+test('Paged APK directory reads span boundaries, support cancellation and leave later resources readable', async t => {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-index-'));
+  t.after(() => fs.rm(folder, { recursive: true, force: true }));
+  const files: Record<string, string> = { 'AndroidManifest.xml': manifest };
+  for (let i = 0; i < 420; i++) { files['assets/' + 'a'.repeat(510) + i + '.png'] = String(i); }
+  files['assets/first.png'] = 'ab'.repeat(80000);
+  files['assets/last.png'] = 'last';
+  const sample = path.join(folder, 'many.apk');
+  await fs.writeFile(sample, zip(files));
+  const archive = await ApkArchive.open(sample);
+  try {
+    assert.equal(archive.names().length, Object.keys(files).length);
+    assert.equal((await archive.read('assets/first.png', 160000)).length, 160000);
+    assert.equal((await archive.read('assets/last.png', 4)).toString(), 'last');
+    await assert.rejects(archive.read('assets/first.png', 40), /资源超过/);
+  } finally { archive.close(); }
+  const signal = new AbortController();
+  const reading = ApkArchive.open(sample, signal.signal);
+  setImmediate(() => signal.abort(new Error('cancel index')));
+  await assert.rejects(reading, /cancel index/);
+});
+
+test('Canvas entry uses a bounded class profile and keeps all DEX strings out of script syntax', async t => {
+  const { document, local, source } = await setup(t);
+  assert.equal(document.state.kind, 'canvas');
+  assert.equal(document.state.selected, 'canvas:main');
+  assert.equal(document.canvas?.assets.size, 5);
+  assert.equal(document.rail, undefined);
+  assert.match(document.page, /<canvas /);
+  assert.match(document.page, /connect-src 'none'/);
+  assert.match(document.page, /script-src 'nonce-YWJjZA=='/);
+  assert.doesNotMatch(document.page, /unsafe-eval|unsafe-inline|<script>unexpected/);
+  assert.equal(document.page.match(/<\/script>/g)?.length, 1);
+  assert.ok(document.page.includes('\\u003c/script\\u003e'));
+  assert.equal(local.render(local.initial, '"><script>').state.kind, 'info');
+  for (const [name, text, dex] of [['missing', manifest, Buffer.from('dex')],
+    ['other', manifest.replace('com.cloudmeadow.game', 'other.app'), fixtureDex()]] as const) {
+    const file = await source(name + '.apk', zip({ ...assets, 'AndroidManifest.xml': text, 'classes.dex': dex }));
+    const app = await openLocalApk(file.localPath, name, () => {});
+    const unavailable = app.render(app.initial, 'nonce');
+    assert.equal(unavailable.state.kind, 'info');
+    assert.equal(unavailable.page, '');
+    assert.equal(unavailable.canvas, undefined);
+  }
+});
+
+test('DEX rejects oversized tables, broken offsets, invalid code and branches before rendering', () => {
+  const bytes = fixtureDex();
+  assert.throws(() => readDex(bytes.subarray(0, 111)), /DEX/);
+  for (const [offset, value] of [[32, 2], [40, 1234], [56, 6001], [60, 0xffffffff], [96, 401]]) {
+    const copy = Buffer.from(bytes);
+    copy.writeUInt32LE(value, offset);
+    assert.throws(() => readDex(copy), /DEX/);
+  }
+  for (const word of [0xff, 0x0528, 0x0112, 0x032b]) {
+    const dex = readDex(bytes);
+    dex.bodies[0].code = Buffer.from([word & 255, word >> 8]);
+    assert.throws(() => compileCanvas(dex), /DEX/);
+  }
+});
+
+test('Compiled numeric code uses DEX register arithmetic, branches, wide values and bounded loops', () => {
+  function run(words: number[]) {
+    const code = Buffer.alloc(words.length * 2);
+    words.forEach((v, i) => code.writeUInt16LE(v, i * 2));
+    const dex: CanvasDex = {
+      info: { types: ['LF;'], parents: [-1], strings: [fixtureText], initial: [], fields: [],
+        methods: [{ name: 'fixture', owner: 0, args: [], result: 'I', static: true }] },
+      bodies: [{ code, id: 0, inputs: 0, registers: 4, handlers: [] }]
+    };
+    const { script } = compileCanvas(dex);
+    assert.doesNotMatch(script, /unexpected|fixture/);
+    // Only the literal arithmetic fixtures below are evaluated by this test.
+    const link = Function('"use strict";return (' + script + ')')();
+    let ticks = 0;
+    return link({ tick() { if (++ticks > 30) throw Error('loop'); } })[0]();
+  }
+  assert.equal(run([0x3012, 0x5112, 0x0290, 0x0100, 0x020f]), 8);
+  assert.equal(run([0x3012, 0x00d8, 0xff00, 0x0039, 0xfffe, 0x000f]), 0);
+  assert.equal(run([0x0016, 0xfff9, 0x0010]), -7n);
+  assert.throws(() => run([0x0028]), /loop/);
+});
+
+test('Canvas bridge only reads referenced assets, flushes saves on close, and evicts by APK digest', async t => {
+  const { root, document, cache, entry, input, source } = await setup(t);
+  assert.ok(document.canvas);
+  const bridge = () => new CanvasBridge(document.canvas!, root, entry.id, entry.sha256);
+  const port = bridge();
+  const read = (value: unknown[]) => port.request({ action: 'read', value });
+  assert.equal((await read(['classes.dex'])).status, 403);
+  assert.equal((await read(['../index.json'])).status, 403);
+  assert.equal((await read(new Array(25).fill('assets/art/skins.tsv'))).status, 400);
+  assert.deepEqual(JSON.parse((await read(['assets/art/skins.tsv'])).body), ['cw==']);
+  assert.equal((await port.request({ action: 'save', value: [['../elsewhere', 'aw==']] })).status, 400);
+  assert.equal((await port.request({ action: 'images', value: [{}] })).status, 400);
+  const prefs = [['current', 'YWJj'], ['previous', 'ZA==']];
+  const images = [{ id: 1, name: 'test', skin: 1, digest: '0'.repeat(64), image: 'iVBORw0KGgo=' }];
+  const a = port.request({ action: 'save', value: prefs });
+  const b = port.request({ action: 'images', value: images });
+  await port.close();
+  assert.equal((await a).status, 200);
+  assert.equal((await b).status, 200);
+  assert.equal((await read(['assets/art/skins.tsv'])).status, 429);
+  await cache.get(input, () => {}, undefined, true);
+  const reopened = bridge();
+  assert.deepEqual(JSON.parse((await reopened.request({ action: 'restore' })).body), { prefs, images });
+  await reopened.close();
+  const later = new Date(Date.now() + 5000);
+  await fs.utimes(input.localPath, later, later);
+  const updated = await cache.get(input, () => {});
+  assert.equal(entry.sha256, updated.sha256);
+  const sameContent = new CanvasBridge(document.canvas, root, updated.id, updated.sha256);
+  assert.deepEqual(JSON.parse((await sameContent.request({ action: 'restore' })).body), { prefs, images });
+  await sameContent.close();
+  for (let i = 0; i < 5; i++) { await cache.get(await source(i + '.apk', apk(String(i))), () => {}); }
+  assert.equal((await cache.list()).length, 5);
+  assert.equal((await fs.readdir(cache.directory)).filter(name => name.includes('.canvas')).length, 0);
+});
+
+type Adapter = (self: object | null, name: string, args: unknown[], method: object, cls: string) => unknown;
+function adapters() {
+  const map = new Map<string, Adapter>();
+  const env = {
+    api(names: string, fn: Adapter) { for (const name of names.split(' ')) map.set(name, fn); },
+    error: (type: string) => new Error(type), bounded: (n: number) => n, allocate() {}, tick() {},
+    unsupported: assert.fail
+  };
+  java(env); streams(env);
+  return (cls: string, self: object | null, name: string, ...args: unknown[]) =>
+    map.get(cls)!(self, name, args, { args: [] }, cls);
+}
+test('Clearing a Java sublist updates the original hand for matches and transfers', () => {
+  const call = adapters();
+  const hand = { items: [3, 1, 1, 1, 2] }, reserve = { items: [] };
+  call('List', call('List', hand, 'subList', 1, 4) as object, 'clear');
+  assert.deepEqual(hand.items, [3, 2]);
+  const first = call('List', hand, 'subList', 0, 1) as object;
+  call('List', reserve, 'addAll', first);
+  call('List', first, 'clear');
+  assert.deepEqual(hand.items, [2]);
+  assert.deepEqual(reserve.items, [3]);
+});
+
+test('Java data streams preserve signed values, big endian order, Base64 and CRC32 across reload', () => {
+  const call = adapters();
+  const bytes = {}, out = {}, input = {}, reader = {}, checksum = {};
+  call('ByteArrayOutputStream', bytes, '<init>');
+  call('DataOutputStream', out, '<init>', bytes);
+  for (let i = 0; i < 129; i++) call('DataOutput', out, 'writeShort', i);
+  call('DataOutput', out, 'writeInt', -810);
+  call('DataOutput', out, 'writeLong', -9423423324841825n);
+  const encoded = call('Base64', null, 'encodeToString', call('ByteArrayOutputStream', bytes, 'toByteArray'));
+  call('ByteArrayInputStream', input, '<init>', call('Base64', null, 'decode', encoded));
+  call('DataInputStream', reader, '<init>', input);
+  for (let i = 0; i < 129; i++) assert.equal(call('DataInput', reader, 'readShort'), i);
+  assert.equal(call('DataInput', reader, 'readInt'), -810);
+  assert.equal(call('DataInput', reader, 'readLong'), -9423423324841825n);
+  assert.throws(() => call('DataInput', reader, 'readByte'), /IOException/);
+  call('CRC32', checksum, '<init>');
+  call('CRC32', checksum, 'update', Buffer.from('123456789'));
+  assert.equal(call('CRC32', checksum, 'getValue'), 0xcbf43926n);
+});

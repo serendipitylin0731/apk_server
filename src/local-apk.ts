@@ -2,16 +2,17 @@ import * as path from 'node:path';
 import { ApkArchive } from './apk-archive';
 import { parseApkResources, parseApkXml, ApkXmlNode } from './apk-resources';
 import { buildApkLayout } from './apk-layout';
+import type { CanvasApp } from './canvas-page';
 import type { RailApplication } from './rail-bridge';
 import { aborted, Progress } from './types';
 
 const mib = 1024 ** 2;
 interface Page { id: string; label: string }
 export interface LocalState {
-  kind: 'web' | 'layout' | 'info'; title: string; packageName: string; version: string; activity: string;
+  kind: 'web' | 'layout' | 'canvas' | 'info'; title: string; packageName: string; version: string; activity: string;
   detail: string; pages: Page[]; selected: string;
 }
-export interface PageDocument { state: LocalState; page: string; rail?: RailApplication }
+export interface PageDocument { state: LocalState; page: string; rail?: RailApplication; canvas?: CanvasApp }
 export interface LocalApk {
   initial: string;
   render(id: string, nonce: string): PageDocument;
@@ -129,7 +130,21 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
       pages.push({ id: 'layout:' + name, label: layoutNames.get(name) + ' · ' + name });
     }
     const abi = [...apk.abis].sort().join('、');
-    const info = '此 APK 没有可直接呈现的网页或 XML 布局。界面可能在运行时由应用代码创建。' + (abi ? ' 包含原生库：' + abi + '。' : '');
+    let canvas: CanvasApp | undefined;
+    if (pkg === 'com.cloudmeadow.game' && apk.size('classes.dex')) {
+      progress('正在准备应用画布和交互逻辑');
+      try {
+        const { prepareCanvas } = await import('./canvas-page');
+        canvas = await prepareCanvas(apk, table, pkg, meta.activity, signal);
+        pages.unshift({ id: 'canvas:main', label: meta.title + ' · 交互画布' });
+      } catch (error) {
+        aborted(signal);
+        notes.push('无法加载此版本的画布。' + (error instanceof Error ? error.message : ''));
+      }
+    }
+    const info = (apk.size('classes.dex')
+      ? '未找到网页或 XML 布局。此应用可能通过代码绘制界面，当前版本尚未适配它的运行接口。'
+      : '安装包内未找到可预览的网页、XML 布局或应用画布。') + (abi ? ' 包含原生库：' + abi + '。' : '');
     if (web.pages.length && webPriority(web.pages[0].label) <= 1) { pages.unshift(...web.pages); }
     else { pages.push(...web.pages); }
     const initial = pages[0]?.id ?? '';
@@ -137,11 +152,14 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
     const setup = rail ? (await import('./rail-bridge')).installRailBridge : undefined;
     return { initial, render(id, nonce) {
       if (id && !pages.some(page => page.id === id)) { throw new Error('选中的 APK 资源不存在。'); }
-      const kind = id.startsWith('web:') ? 'web' : id.startsWith('layout:') ? 'layout' : 'info';
+      const kind = id === 'canvas:main' ? 'canvas' : id.startsWith('web:') ? 'web' : id.startsWith('layout:') ? 'layout' : 'info';
       const service = id === 'web:index.html' ? rail : undefined;
       let detail = info, page = '';
       try {
-        if (kind === 'web') {
+        if (kind === 'canvas') {
+          detail = '运行包内画布与交互逻辑。点击画面后可用方向键、回车和 Esc，图鉴支持滚轮翻页。';
+          page = canvas!.render(nonce);
+        } else if (kind === 'web') {
           detail = service ? ('unavailable' in service ? service.unavailable : '使用 APK 内的 Python 服务，通过宿主机查询 12306。')
             : '包内网页脚本自动运行，可通过宿主机联网。';
           const parameters: string[] = [];
@@ -162,7 +180,7 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
         return { state: { ...meta, kind: 'info', detail: '此资源无法呈现。' + (error instanceof Error ? error.message : String(error)),
           pages, selected: id }, page: '' };
       }
-      return { state: { ...meta, kind, detail: [detail, ...notes].join(' '), pages, selected: id }, page, rail: service };
+      return { state: { ...meta, kind, detail: [detail, ...notes].join(' '), pages, selected: id }, page, rail: service, canvas: kind === 'canvas' ? canvas : undefined };
     } };
   } finally { nested?.close(); apk.close(); }
 }

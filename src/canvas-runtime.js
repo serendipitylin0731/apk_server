@@ -1,0 +1,199 @@
+// This function and the API adapters are serialized into the sandboxed
+// document. Neither the browser code nor an APK method runs in the host.
+module.exports = function launchCanvas(data, link, install) {
+  'use strict';
+  const { types, parents, methods, fields, strings: str, traps } = data;
+  const simple = t => t[0] === '[' ? 'Array' : t.slice(t.lastIndexOf('/') + 1, -1);
+  const classes = types.map(simple);
+  const libraries = new Map(), statics = new Map(), initialized = new Set();
+  const table = types.map(() => new Map());
+  const signatures = methods.map(m => m.name + '(' + m.args.join('') + ')' + m.result);
+  const floatBits = new DataView(new ArrayBuffer(8));
+  const F = x => { floatBits.setInt32(0, x); return floatBits.getFloat32(0); };
+  const Fb = x => { floatBits.setFloat32(0, x); return floatBits.getInt32(0); };
+  const D = x => { floatBits.setBigInt64(0, x); return floatBits.getFloat64(0); };
+  const Db = x => { floatBits.setFloat64(0, x); return floatBits.getBigInt64(0); };
+  const fromBits = (type, val) => type === 'F' ? F(val) : type === 'D' ? D(val) : val;
+  const toBits = (type, val) => type === 'F' ? Fb(val) : type === 'D' ? Db(val) : type === 'Z' ? +!!val : val ?? 0;
+  class PreviewError extends Error {}
+  const fail = (why = '无效的控制流') => { throw new PreviewError(why); };
+  const error = (name, message) => Object.assign(new Error(message || name), { javaType: name });
+  let operations = 0, bytes = 0, since = 0;
+  function reset() { operations = 0; bytes = 0; since = performance.now(); }
+  function tick() {
+    if (++operations > 3000000 || (!(operations & 4095) && performance.now() - since > 2400)) {
+      fail('当前操作超过轻量预览计算上限');
+    }
+  }
+  function allocate(n) {
+    if (!Number.isSafeInteger(n) || n < 0 || (bytes += n) > 64 * 1024 * 1024) { fail('本次操作分配的内存过多'); }
+  }
+  const bounded = (x, limit = 262144) => {
+    if (!Number.isSafeInteger(x) || x < 0 || x > limit) { fail('数组或字符串长度超限'); }
+    return x;
+  };
+  function cmp(op, x, y) {
+    if (op !== 49) {
+      const decode = op < 47 ? F : D;
+      x = decode(x); y = decode(y);
+      if (Number.isNaN(x) || Number.isNaN(y)) return op % 2 ? -1 : 1;
+    }
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+  function divide(x, y, mod) {
+    if (!y) throw error('ArithmeticException');
+    return (mod ? x % y : x / y) | 0;
+  }
+  function cast(x, wide) {
+    x = Math.trunc(x) || 0;
+    if (!wide) return Math.max(-2147483648, Math.min(x, 2147483647));
+    return x >= 2 ** 63 ? 9223372036854775807n : x <= -(2 ** 63) ? -9223372036854775808n : BigInt(x);
+  }
+  const clazz = t => ({ typeIndex: t });
+  const protocol = (o, t) => {
+    for (let i = o?.t; i >= 0; i = parents[i]) if (i === t) return true;
+    return false;
+  };
+  const isA = (o, t) => o !== 0 && (protocol(o, t) || classes[t] === 'Object' ||
+    typeof o === 'string' && ['String', 'CharSequence'].includes(classes[t]) ||
+    classes[t] === 'Array' && (Array.isArray(o) || ArrayBuffer.isView(o)));
+  function checkCast(o, t) {
+    if (parents[t] >= 0 && o !== 0 && !protocol(o, t) && table[t].size) throw error('ClassCastException');
+  }
+  const lengthOf = obj => {
+    if (!Array.isArray(obj) && !ArrayBuffer.isView(obj)) throw error('NullPointerException');
+    return obj.length;
+  };
+  function arr(type, n, items) {
+    bounded(n, 1048576); allocate(8 * n);
+    const kind = types[type][1];
+    let result;
+    if ('[L'.includes(kind)) result = new Array(n).fill(0);
+    else if ('JD'.includes(kind)) result = new BigInt64Array(n);
+    else if ('BZ'.includes(kind)) result = new Uint8Array(n);
+    else if (kind === 'C') result = new Uint16Array(n);
+    else if (kind === 'S') result = new Int16Array(n);
+    else result = new Int32Array(n);
+    if (items) fill(result, items);
+    return result;
+  }
+  function fill(array, items) {
+    if (items.length > lengthOf(array)) throw error('ArrayIndexOutOfBoundsException');
+    for (let i = 0; i < items.length; i++) array[i] = items[i];
+  }
+  function index(array, i) {
+    if (!Number.isInteger(i) || i < 0 || i >= lengthOf(array)) throw error('ArrayIndexOutOfBoundsException');
+    return i;
+  }
+  function getAt(array, i, op) {
+    const v = array[index(array, i)];
+    return op === 0x48 ? v << 24 >> 24 : v;
+  }
+  function setAt(array, i, v) { array[index(array, i)] = v; }
+
+  function init(t) {
+    if (t < 0 || initialized.has(t)) return;
+    initialized.add(t);
+    init(parents[t]);
+    const clinit = table[t].get('<clinit>()V');
+    if (clinit !== undefined) code[clinit]();
+  }
+  function make(t) {
+    init(t);
+    allocate(80);
+    return { t, fields: Object.create(null) };
+  }
+  const defaultValue = f => f.type === 'J' || f.type === 'D' ? 0n : 0;
+  function load(i) {
+    const field = fields[i];
+    init(field.owner);
+    if (statics.has(i)) return statics.get(i);
+    if (parents[field.owner] !== -1) return defaultValue(field);
+    if (field.name === 'SDK_INT') return 35;
+    return field.name;
+  }
+  function store(i, v) { init(fields[i].owner); statics.set(i, v); }
+  const exposed = new Set(['ascent', 'descent', 'left', 'right', 'bottom', 'top', 'density',
+    'inJustDecodeBounds', 'inSampleSize', 'outHeight', 'outWidth']);
+  function get(o, i) {
+    if (!o) throw error('NullPointerException');
+    const field = fields[i];
+    if (parents[field.owner] >= 0) return o.fields[i] ?? defaultValue(field);
+    if (!exposed.has(field.name)) fail('无法读取 Android 属性');
+    return toBits(field.type, o[field.name] ?? 0);
+  }
+  function set(o, i, value) {
+    if (!o) throw error('NullPointerException');
+    const field = fields[i];
+    if (parents[field.owner] >= 0) { o.fields[i] = value; return; }
+    if (!exposed.has(field.name)) fail('无法写入 Android 属性');
+    o[field.name] = fromBits(field.type, value);
+  }
+  function trap(id, pc, thrown) {
+    tick();
+    if (thrown instanceof PreviewError || thrown instanceof RangeError || thrown instanceof TypeError) throw thrown;
+    const kind = thrown?.javaType ?? classes[thrown?.t];
+    if (!kind) throw thrown;
+    const area = traps[id].find(block => pc >= block.start && pc < block.end);
+    if (area) {
+      for (const [type, target] of area.targets) {
+        const handler = classes[type];
+        if (type === -1 || handler === kind || handler === 'Throwable' ||
+            handler === 'Exception' && !kind.endsWith('Error') ||
+            handler === 'RuntimeException' && kind.endsWith('Exception') && !kind.endsWith('IOException')) return target;
+      }
+    }
+    throw thrown;
+  }
+  function find(t, sig) {
+    for (let owner = t; owner >= 0; owner = parents[owner]) {
+      const found = table[owner].get(sig);
+      if (found !== undefined) return found;
+    }
+  }
+  const native = methods.map(m => {
+    let t = m.owner;
+    while (parents[t] >= 0) t = parents[t];
+    return classes[t];
+  });
+  function invoke(id, mode, ...values) {
+    const method = methods[id], isStatic = mode === 3;
+    if (isStatic) init(method.owner);
+    if ((mode === 0 || mode === 4) && values[0]?.t !== undefined) {
+      const found = find(values[0].t, signatures[id]);
+      if (found !== undefined) return code[found](...values);
+    }
+    if (code[id]) return code[id](...values);
+    const self = isStatic ? null : values.shift();
+    if (self === 0) throw error('NullPointerException', method.name);
+    const owner = native[id], api = libraries.get(owner);
+    if (!api) fail('未适配的接口 ' + owner + '.' + method.name);
+    for (let i = 0; i < values.length; i++) values[i] = fromBits(method.args[i], values[i]);
+    const result = api(self, method.name, values, method, owner);
+    if (result instanceof Promise) {
+      return result.then(value => { since = performance.now(); return toBits(method.result, value); });
+    }
+    return toBits(method.result, result);
+  }
+  const code = link({ F, Fb, D, Db, str, make, arr, fill, clazz, checkCast, isA, invoke, get, set,
+    load, store, getAt, setAt, lengthOf, cmp, divide, cast, tick, trap, fail });
+  for (const key of Object.keys(code)) table[methods[key].owner].set(signatures[key], Number(key));
+  for (const [id, value] of data.initial) statics.set(id, 'JD'.includes(fields[id].type) ? BigInt(value) : value);
+  function call(o, name, ...args) {
+    for (let t = o?.t; t >= 0; t = parents[t]) {
+      for (const id of table[t].values()) {
+        const m = methods[id];
+        if (!m.static && m.name === name && m.args.length === args.length) return code[id](o, ...args);
+      }
+    }
+    fail('找不到回调 ' + name);
+  }
+  const env = {
+    data, classes, float: F, make, get, set, load, call, error, fail, bounded, allocate, tick, reset,
+    api(names, fn) { for (const name of names.split(' ')) libraries.set(name, fn); },
+    unsupported(type, name) { fail('未适配的接口 ' + type + '.' + name); }
+  };
+  reset();
+  install.forEach(fn => fn(env));
+  env.start();
+};

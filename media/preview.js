@@ -71,12 +71,20 @@
     frame.title = '安装包内的页面';
     frame.referrerPolicy = 'no-referrer';
     // Let packaged submit handlers run. Both CSPs block form navigation.
-    frame.setAttribute('sandbox', data.scripts ? 'allow-scripts allow-forms' : '');
+    frame.setAttribute('sandbox', data.canvas ? 'allow-scripts' : data.scripts ? 'allow-scripts allow-forms' : '');
     if (Number.isSafeInteger(data.serviceId)) {
       const { port1, port2 } = new MessageChannel();
-      const session = appFrame = { id: data.serviceId, port: port1, pending: new Set(), notice: '正在加载车站目录…' };
+      const session = appFrame = { id: data.serviceId, port: port1, canvas: data.canvas, pending: new Set(), notice: data.canvas ? '' : '正在加载车站目录…' };
       port1.onmessage = event => {
         if (session !== appFrame || !event.data || typeof event.data !== 'object') return;
+        if (data.canvas) {
+          const { id, action, value } = event.data;
+          if (!Number.isSafeInteger(id) || id <= 0 || session.pending.has(id) || session.pending.size >= 8 ||
+              !['read', 'restore', 'save', 'images'].includes(action)) return;
+          session.pending.add(id);
+          send('serviceRequest', { serviceId: session.id, id, action, value });
+          return;
+        }
         if (event.data.type === 'background') {
           const { phase, count } = event.data;
           if (['start', 'complete', 'failed', 'cancel'].includes(phase) && Number.isSafeInteger(count)) {
@@ -93,7 +101,9 @@
       };
       frame.addEventListener('load', () => {
         // Only this opaque document gets the port. Never forward VS Code messages.
-        if (session === appFrame) frame.contentWindow.postMessage({ type: 'apkPreview.service' }, '*', [port2]);
+        if (session !== appFrame) return;
+        frame.contentWindow.postMessage({ type: data.canvas ? 'apkPreview.canvas' : 'apkPreview.service' }, '*', [port2]);
+        if (data.canvas && data.visible === false) port1.postMessage({ visible: false });
       }, { once: true });
     }
     updateDetail();
@@ -117,7 +127,7 @@
       $('error').hidden = !data.error; $('error').textContent = data.error ?? '';
       $('load').textContent = ready ? '重新加载预览' : '加载预览';
       $('reload').hidden = !data.source; $('progress-area').hidden = !busy;
-      const running = { web: '包内网页', layout: '布局预览', info: '安装包信息' }[data.local?.kind] ?? '资源已读取';
+      const running = { web: '包内网页', layout: '布局预览', canvas: '交互画布', info: '安装包信息' }[data.local?.kind] ?? '资源已读取';
       $('status').textContent = ready ? running : busy ? '正在准备' : '等待加载';
       $('status').classList.toggle('ready', ready);
       for (const mode of ['phone', 'tablet']) $(mode).setAttribute('aria-pressed', String(data.mode === mode));
@@ -137,6 +147,8 @@
       else { $('progress').removeAttribute('value'); $('transferred').textContent = data.transfer ? `${size(data.transfer.received)} · 总大小未知` : ''; }
     } else if (data.type === 'localDocument') {
       showDocument(data);
+    } else if (data.type === 'canvasVisibility' && appFrame?.canvas && appFrame.id === data.serviceId) {
+      appFrame.port.postMessage({ visible: data.visible });
     } else if (data.type === 'serviceReply' && appFrame && appFrame.id === data.serviceId && appFrame.pending.delete(data.id)) {
       appFrame.notice = data.notice;
       updateDetail();

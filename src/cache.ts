@@ -49,7 +49,8 @@ export class ApkCache {
       await fs.mkdir(this.directory, { recursive: true });
       let entries = await this.list();
       // Recover incomplete transfers and unindexed files after a killed host.
-      for (const name of await fs.readdir(this.directory)) {
+      const files = await fs.readdir(this.directory);
+      for (const name of files) {
         if ((/^[a-f0-9]{64}\.apk$/.test(name) && !entries.some(e => `${e.id}.apk` === name)) || /^[a-f0-9]{64}\.part$/.test(name)) {
           await fs.rm(path.join(this.directory, name), { force: true });
         }
@@ -57,6 +58,15 @@ export class ApkCache {
       const valid: CacheEntry[] = [];
       for (const entry of entries) { if (await exists(this.file(entry)) && !valid.some(e => e.id === entry.id)) { valid.push(entry); } }
       entries = valid;
+      const clearSnapshots = async (keep?: string) => {
+        for (const name of files) {
+          const digest = /^([a-f0-9]{64})\.canvas(?:-images)?\.json$/.exec(name)?.[1];
+          if (digest && digest !== keep && !entries.some(e => e.sha256 === digest)) {
+            await fs.rm(path.join(this.directory, name), { force: true });
+          }
+        }
+      };
+      await clearSnapshots();
       for (const key of this.verified.keys()) {
         if (!entries.some(entry => entry.id === key)) { this.verified.delete(key); }
       }
@@ -69,7 +79,9 @@ export class ApkCache {
         await atomicJson(this.manifest, entries);
         progress('已命中最近使用缓存'); return hit;
       }
-      // A modified local file replaces its former revision, rather than occupying two slots.
+      // A changed timestamp may still point to identical bytes. Defer clearing
+      // this source's snapshot until the new digest is known.
+      const previous = hit ?? entries.find(entry => entry.source.uri === source.uri);
       for (const entry of [...entries]) {
         if (entry.source.uri === source.uri || entry.id === id) {
           this.verified.delete(entry.id);
@@ -83,6 +95,7 @@ export class ApkCache {
         this.verified.delete(oldest.id);
         await fs.rm(this.file(oldest), { force: true }); entries = entries.filter(e => e.id !== oldest.id);
       }
+      await clearSnapshots(previous?.sha256);
       await atomicJson(this.manifest, entries);
       const temp = path.join(this.directory, `${id}.part`);
       try {
@@ -101,6 +114,7 @@ export class ApkCache {
         // Capture the committed inode after rename, which can update its ctime.
         const current = await fs.lstat(this.file(entry), { bigint: true });
         await atomicJson(this.manifest, [...entries, entry]);
+        if (previous && previous.sha256 !== entry.sha256) { await clearSnapshots(entry.sha256); }
         if (current.isFile() && current.ino !== 0n && current.ino === staged.ino && current.dev === staged.dev &&
             current.size === staged.size && current.mtimeNs === staged.mtimeNs) {
           this.verified.set(entry.id, fileIdentity(current, entry));

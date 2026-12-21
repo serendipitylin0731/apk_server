@@ -7,7 +7,7 @@ export function webviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri, n
   // The srcdoc frame inherits this policy in addition to its own CSP.
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src about:; connect-src https: http: wss: ws:; img-src ${source} data:; font-src data:; style-src ${source} 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri about:; form-action 'none';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src about:; connect-src https: http: wss: ws:; img-src ${source} data:; font-src data:; media-src data:; style-src ${source} 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri about:; form-action 'none';">
 <link href="${asset('preview.css')}" rel="stylesheet"><title>APK Preview</title></head>
 <body data-engine="local"><header><div class="brand"><img class="logo" src="${asset('icon.png')}" alt="" width="40" height="40"><div><strong>APK Preview</strong><small>本地资源预览</small></div></div><button id="logs" class="quiet">运行日志 ↗</button></header>
 <main><aside><div class="section-title">安装包 <span>APK</span></div><div class="file-card"><span class="file-icon">↧</span><strong id="filename">选择安装包</strong><p id="source">点击 APK 文件，或选择其他来源</p></div>

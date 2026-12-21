@@ -1,9 +1,9 @@
 import * as yauzl from 'yauzl';
-import { apkDirectoryBudget } from './zip';
+import { apkDirectoryBudget, openZip } from './zip';
 import { aborted } from './types';
 
 // Retain only entries the local renderer can use. All payload reads are
-// sequential and bounded. An APK, its libraries and its DEX stay on disk.
+// sequential and bounded. Native libraries are never loaded.
 export class ApkArchive {
   private readonly files = new Map<string, yauzl.Entry>();
   readonly abis = new Set<string>();
@@ -12,11 +12,10 @@ export class ApkArchive {
   static async open(source: string | Buffer, signal?: AbortSignal): Promise<ApkArchive> {
     aborted(signal);
     const options = { lazyEntries: true, autoClose: false, strictFileNames: true };
-    const zip = await new Promise<yauzl.ZipFile>((resolve, reject) => {
-      const opened = (error: Error | null, file: yauzl.ZipFile) => error ? reject(error) : resolve(file);
-      if (typeof source === 'string') { yauzl.open(source, options, opened); }
-      else { yauzl.fromBuffer(source, options, opened); }
-    });
+    const zip = typeof source === 'string' ? await openZip(source, false, true) :
+      await new Promise<yauzl.ZipFile>((resolve, reject) => {
+        yauzl.fromBuffer(source, options, (error, file) => error ? reject(error) : resolve(file));
+      });
     const archive = new ApkArchive(zip);
     try {
       const budget = apkDirectoryBudget(zip);
@@ -40,7 +39,8 @@ export class ApkArchive {
             const abi = /^lib\/([\w-]{1,40})\/[^/]+\.so$/.exec(name)?.[1];
             if (abi) { archive.abis.add(abi); }
             if (/^(?:AndroidManifest\.xml|resources\.arsc|assets\/chaquopy\/(?:app\.imy|requirements-common\.imy|build\.json)|ticket_plan_mobile\/runtime\.pyc)$/.test(name)
-              || name === 'ticket_plan_mobile/bootstrap/output_gtfs.zip'
+              || name === 'ticket_plan_mobile/bootstrap/output_gtfs.zip' || name === 'classes.dex'
+              || /^(?:assets\/.+\.(?:tsv|txt)|res\/.+\.(?:mp3|wav))$/.test(name)
               || /\.(?:xml|html?|css|js|mjs|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf)$/i.test(name)) {
               if (archive.files.has(name)) { finish(new Error('安装包包含重复的资源路径。')); return; }
               archive.files.set(name, item);

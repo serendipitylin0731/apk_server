@@ -2,8 +2,8 @@
   "name": "apk-preview",
   "displayName": "APK Preview",
   "icon": "media/icon.png",
-  "description": "在 VS Code 预览 APK 内的网页和布局，支持手机与平板切换、最近使用缓存，以及「轨迹」的本地行程规划。",
-  "version": "1.3.0",
+  "description": "在 VS Code 预览 APK 网页和布局，试玩「咩咩山谷」或测试「轨迹」行程规划，支持手机和横屏平板切换。",
+  "version": "1.4.0",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {

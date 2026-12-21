@@ -1,8 +1,72 @@
+import { Readable } from 'node:stream';
+import * as fs from 'node:fs/promises';
 import * as yauzl from 'yauzl';
 import { aborted, cancelled } from './types';
 
-function open(file: string): Promise<yauzl.ZipFile> {
-  return new Promise((resolve, reject) => yauzl.open(file, { lazyEntries: true, autoClose: true }, (error, zip) => error ? reject(error) : resolve(zip)));
+// A ZIP reader normally performs two filesystem reads per directory entry.
+// Buffer only adjacent metadata reads, and release the page before streaming
+// payloads. Yield periodically even when a large directory is already in RAM.
+class DirectoryReader extends yauzl.RandomAccessReader {
+  private page?: Buffer;
+  private start = 0;
+  private reads = 0;
+  private scanning = true;
+  constructor(private readonly file: fs.FileHandle, private readonly size: number) { super(); }
+
+  finishDirectory(): void { this.scanning = false; this.page = undefined; }
+  override read(buffer: Buffer, offset: number, length: number, position: number,
+    callback: (error: Error | null, bytesRead?: number) => void): void {
+    this.copy(buffer, offset, length, position).then(n => {
+      if (++this.reads % 256 === 0) { setImmediate(callback, null, n); }
+      else { callback(null, n); }
+    }, callback);
+  }
+  private async copy(buffer: Buffer, offset: number, length: number, position: number) {
+    if (!Number.isSafeInteger(position) || position < 0 || position + length > this.size) {
+      throw new Error('ZIP 目录超出文件范围。');
+    }
+    if (!this.scanning) { return (await this.file.read(buffer, offset, length, position)).bytesRead; }
+    if (!this.page || position < this.start || position + length > this.start + this.page.length) {
+      const capacity = Math.max(length, 192 * 1024);
+      const start = Math.max(0, Math.min(position, this.size - capacity));
+      const page = Buffer.allocUnsafe(Math.min(capacity, this.size - start));
+      const { bytesRead } = await this.file.read(page, 0, page.length, start);
+      if (bytesRead < position + length - start) { throw new Error('ZIP 目录不完整。'); }
+      this.start = start;
+      this.page = page.subarray(0, bytesRead);
+    }
+    return this.page.copy(buffer, offset, position - this.start, position - this.start + length);
+  }
+  private async *chunks(start: number, end: number) {
+    // Destroying a FileHandle stream would also close the shared descriptor.
+    for (let pos = start; pos < end;) {
+      const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, end - pos));
+      const { bytesRead } = await this.file.read(buffer, 0, buffer.length, pos);
+      if (!bytesRead) { throw new Error('ZIP 资源不完整。'); }
+      pos += bytesRead;
+      yield buffer.subarray(0, bytesRead);
+    }
+  }
+  override _readStreamForRange(start: number, end: number) {
+    return Readable.from(this.chunks(start, end), { objectMode: false });
+  }
+  override close(callback: (error?: Error) => void): void {
+    this.file.close().then(() => callback(), callback);
+  }
+}
+
+export async function openZip(file: string, autoClose: boolean, strictFileNames = false) {
+  const handle = await fs.open(file, 'r');
+  try {
+    const { size } = await handle.stat();
+    const reader = new DirectoryReader(handle, size);
+    const zip = await yauzl.fromRandomAccessReaderPromise(reader, size, { lazyEntries: true, autoClose, strictFileNames });
+    zip.once('end', () => reader.finishDirectory());
+    return zip;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
 }
 export function apkDirectoryBudget(zip: yauzl.ZipFile): (entry: yauzl.Entry) => void {
   if (zip.entryCount > 40000) { throw new Error('安装包条目超过轻量预览上限。'); }
@@ -15,7 +79,7 @@ export function apkDirectoryBudget(zip: yauzl.ZipFile): (entry: yauzl.Entry) => 
 
 async function entries(file: string, visit: (entry: yauzl.Entry, zip: yauzl.ZipFile) => Promise<void>, signal?: AbortSignal): Promise<void> {
   aborted(signal);
-  const zip = await open(file);
+  const zip = await openZip(file, true);
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     const finish = (error?: unknown) => {

@@ -9,6 +9,8 @@ const yauzl = require('yauzl');
 const { supported } = require('./build-runtime.cjs');
 
 const extensionModules = ['extension', 'local-apk', 'apk-archive', 'apk-layout', 'apk-resources', 'apk-web',
+  'canvas-dex', 'canvas-compiler', 'canvas-page', 'canvas-bridge', 'canvas-runtime', 'canvas-java', 'canvas-io',
+  'canvas-android', 'canvas-bitmap', 'canvas-graphics', 'canvas-screen', 'canvas-audio', 'canvas-dialog', 'canvas-storage',
   'rail-bridge', 'rail-catalog', 'rail-network', 'python-service', 'cache', 'io', 'types', 'webview', 'zip'];
 const mediaFiles = ['media/preview.js', 'media/preview.css', 'media/icon.png'];
 const runtimeDependencies = ['@xmldom/xmldom', 'parse5', 'yauzl'];
