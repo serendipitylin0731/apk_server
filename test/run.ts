@@ -4,4 +4,5 @@ import './download.test';
 import './apk-resources.test';
 import './apk-layout.test';
 import './apk-web.test';
+import './rail-catalog.test';
 import './local-editor.test';

@@ -5,10 +5,10 @@ import { buildApkWebPage } from '../src/apk-web';
 
 const nonce = 'test-web-nonce';
 const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jp1sAAAAASUVORK5CYII=', 'base64');
-function page(html: string, assets: Record<string, string | Buffer> = {}, scripts = false): string {
+function page(html: string, assets: Record<string, string | Buffer> = {}): string {
   const files = new Map<string, Buffer>([['views/index.html', Buffer.from(html)]]);
   for (const [file, data] of Object.entries(assets)) { files.set(file, Buffer.from(data)); }
-  return buildApkWebPage('views/index.html', files, nonce, scripts);
+  return buildApkWebPage('views/index.html', files, nonce);
 }
 
 function elements(html: string): Tree.Element[] {
@@ -33,30 +33,34 @@ test('packaged HTML uses the offline web root, stylesheet-relative URLs, sprites
   assert.ok(doc.includes('value="本地"'));
 });
 
-test('static pages strip active markup, event handlers, navigation, package policies and foreign namespaces', () => {
+test('automatic scripts still exclude event handlers, external navigation, package policies and foreign namespaces', () => {
   const doc = page('<base href="https://external.test"><meta http-equiv="refresh" content="0;url=https://external.test">' +
-    '<meta http-equiv="Content-Security-Policy" content="default-src *"><body onload="run()"><script>bad()</script>' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src *"><body onload="run()"><script type="text/plain">ignored()</script>' +
     '<a href="https://external.test/" ping="https://external.test/">outside</a><a href="#local">inside</a>' +
     '<iframe srcdoc="secret"></iframe><object data="secret"></object><svg><foreignObject><p>secret</p></foreignObject></svg>' +
     '<form action="https://external.test/"><button formaction="https://external.test/">go</button></form>');
-  assert.doesNotMatch(doc, /<script|\bonload=|https:\/\/external|secret|<iframe|<object|<base|http-equiv="refresh"|default-src \*/);
+  assert.doesNotMatch(doc, /<script|\bonload=|https:\/\/external|secret|<iframe|<object|http-equiv="refresh"|default-src \*/);
+  assert.deepEqual(doc.match(/<base[^>]*>/g), ['<base href="about:srcdoc">']);
   assert.match(doc, /<a href="#local">inside<\/a>/);
   assert.match(doc, /form-action 'none'/);
-  assert.match(doc, /script-src 'none'/);
+  assert.match(doc, /frame-src 'none'/);
+  assert.match(doc, /base-uri about:;/);
 });
 
-test('interactive mode embeds only classic scripts, honors defer and contains raw source in its element', () => {
+test('web pages automatically embed packaged scripts and standalone modules, with network data access and deferred order', () => {
   const text = "window.mark = '</SCRIPT><img src=x onerror=bad()>';";
   const doc = page('<head><script defer src="/scripts/main.js"></script></head><body><input id="q"><script>local()</script>' +
-    '<script src="https://external.test/other.js"></script><script type="module">moduleOnly()</script></body>',
-    { 'scripts/main.js': text }, true);
+    '<script src="https://external.test/other.js"></script><script type="module" src="/scripts/view.mjs"></script></body>',
+    { 'scripts/main.js': text, 'scripts/view.mjs': 'moduleOnly()' });
   const nodes = elements(doc);
-  assert.equal(nodes.filter(x => x.tagName === 'script').length, 2);
+  assert.equal(nodes.filter(x => x.tagName === 'script').length, 3);
   assert.ok(nodes.filter(x => x.tagName === 'script').every(e => e.attrs.some(a => a.name === 'nonce' && a.value === nonce)));
   assert.ok(!nodes.some(e => e.tagName === 'img' || e.attrs.some(a => a.name === 'onerror')));
   assert.ok(doc.indexOf('local()') < doc.indexOf('window.mark'));
-  assert.doesNotMatch(doc, /moduleOnly\(\)|external\.test|unsafe-eval/);
-  assert.match(doc, /connect-src 'none'/);
+  assert.match(doc, /type="module">moduleOnly\(\)/);
+  assert.doesNotMatch(doc, /external\.test|unsafe-eval/);
+  assert.match(doc, /connect-src https: http: wss: ws:;/);
+  assert.match(doc, /script-src 'unsafe-inline';/);
   assert.match(doc, /script-src 'nonce-test-web-nonce'/);
 });
 

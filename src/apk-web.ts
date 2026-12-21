@@ -6,7 +6,7 @@ const pageLimit = 6 * 1024 * kib;
 const htmlTags = new Set(('html head body title main section header footer article aside nav div span p h1 h2 h3 h4 h5 h6 ' +
   'ul ol li dl dt dd figure figcaption picture source img a b strong i em small sub sup mark code pre blockquote br hr ' +
   'table caption colgroup col thead tbody tfoot tr th td form fieldset legend label input select option optgroup ' +
-  'textarea button datalist output meter progress details summary time canvas address center u s kbd samp').split(' '));
+  'textarea button datalist output meter progress details summary dialog time canvas address center u s kbd samp').split(' '));
 const svgTags = new Set(('svg g path rect circle ellipse line polyline polygon defs symbol use title desc text tspan ' +
   'linearGradient radialGradient stop').split(' '));
 const voidTags = new Set(['img', 'source', 'input', 'br', 'hr', 'col']);
@@ -16,7 +16,7 @@ const htmlAttrs = new Set(('media sizes lang dir role tabindex hidden title widt
 const svgAttrs = new Set(('viewBox preserveAspectRatio x y x1 x2 y1 y2 cx cy r rx ry d points width height transform ' +
   'opacity fill fill-rule fill-opacity stroke stroke-width stroke-opacity stroke-linecap stroke-linejoin stroke-dasharray ' +
   'stroke-dashoffset vector-effect offset stop-color stop-opacity gradientUnits gradientTransform clip-path clip-rule ' +
-  'text-anchor font-size font-weight mask patternUnits patternTransform markerWidth markerHeight refX refY orient').split(' '));
+  'text-anchor font-size font-weight mask patternUnits patternTransform markerWidth markerHeight refX refY orient pathLength').split(' '));
 const images = new Map(Object.entries({ '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
   '.webp': 'image/webp', '.svg': 'image/svg+xml' }));
 const fonts = new Map(Object.entries({ '.woff': 'font/woff', '.woff2': 'font/woff2' }));
@@ -157,8 +157,8 @@ function svgImage(data: Buffer): { bytes: Buffer; size: [number, number] } | und
   return { bytes: Buffer.from(out.join('')), size: [Math.ceil(width), Math.ceil(height)] };
 }
 
-/** Build an inert-by-default document for an opaque sandboxed srcdoc iframe. */
-export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer>, nonce: string, scripts: boolean): string {
+/** The optional setup function comes from the extension, never from the APK. */
+export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer>, nonce: string, setup?: () => void): string {
   if (!/^[A-Za-z0-9+/_=-]{1,128}$/.test(nonce)) { throw new Error('无效的预览页面令牌。'); }
   const source = files.get(entry);
   if (!source) { throw new Error('找不到所选网页。'); }
@@ -221,25 +221,27 @@ export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer
   };
   const styleTag = (s: string) => '<style nonce="' + nonce + '">' + s + '</style>';
   // Two intersecting policies: possession of a script's nonce must not grant
-  // permission to fetch external scripts, even in explicitly interactive mode.
-  const policy = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; connect-src 'none'; " +
-    "img-src data:; font-src data:; style-src 'unsafe-inline'; script-src " + (scripts ? "'unsafe-inline'" : "'none'") + ";";
-  const authorized = "style-src 'nonce-" + nonce + "'; script-src " + (scripts ? "'nonce-" + nonce + "'" : "'none'") + ";";
+  // permission to execute scripts from the network. Requests for data use
+  // the browser's own network stack, including its usual cross-origin rules.
+  const policy = "default-src 'none'; base-uri about:; form-action 'none'; frame-src 'none'; connect-src https: http: wss: ws:; " +
+    "img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';";
+  const authorized = "style-src 'nonce-" + nonce + "'; script-src 'nonce-" + nonce + "';";
   const meta = (csp: string) => '<meta http-equiv="Content-Security-Policy" content="' + csp + '">';
   function script(e: Tree.Element) {
-    if (!scripts || !/^(?:|text\/javascript|application\/javascript)$/i.test((attr(e, 'type') ?? '').trim())) { return; }
+    const type = (attr(e, 'type') ?? '').trim().toLowerCase();
+    if (!['', 'text/javascript', 'application/javascript', 'module'].includes(type)) { return; }
     const src = attr(e, 'src');
     let text: string;
     if (src !== undefined) {
       const file = local(entry, src)?.file;
-      const data = file && /\.js$/i.test(file) ? files.get(file) : undefined;
+      const data = file && /\.m?js$/i.test(file) ? files.get(file) : undefined;
       if (!data) { return; }
       if (data.length > 768 * kib) { tooLarge(); }
       spend(data.length); text = data.toString('utf8');
     } else { text = raw(e); }
     // Never let an external source file change the HTML tokenizer's script state.
     text = text.replace(/<\/script/gi, match => '<\\/' + match.slice(2)).replace(/<!--/g, '<\\!--');
-    const tag = '<script nonce="' + nonce + '">' + text + '</script>';
+    const tag = '<script nonce="' + nonce + '"' + (type === 'module' ? ' type="module"' : '') + '>' + text + '</script>';
     if (src !== undefined && (attr(e, 'defer') !== undefined || attr(e, 'async') !== undefined)) { deferred.push(tag); }
     else { write(tag); }
   }
@@ -318,6 +320,7 @@ export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer
         continue;
       }
       if (name === 'href' && tag === 'a' && /^#[\w.-]+$/.test(value)) { write(' href="' + escape(value) + '"'); continue; }
+      if (name === 'method' && tag === 'form' && value === 'dialog') { write(' method="dialog"'); continue; }
       if ((tag === 'canvas' || svg) && (name === 'width' || name === 'height') &&
           !/^(?:\d{1,3}(?:\.\d+)?(?:px|%)?|1[0-9]{3}(?:px)?)$/.test(value)) { continue; }
       if (prefix || name === 'data-apk-css' || name === 'type' && tag === 'input' && /^(file|image)$/i.test(value)) { continue; }
@@ -327,7 +330,11 @@ export function buildApkWebPage(entry: string, files: ReadonlyMap<string, Buffer
     }
     write('>');
     if (tag === 'head') {
-      write('<meta charset="utf-8">' + meta(policy) + meta(authorized) + '<meta name="viewport" content="width=device-width,initial-scale=1">');
+      // Without our own base, # links and history.pushState target VS Code's
+      // URL and the opaque frame rejects navigation with a SecurityError.
+      write('<meta charset="utf-8">' + meta(policy) + meta(authorized) + '<base href="about:srcdoc">' +
+        '<meta name="viewport" content="width=device-width,initial-scale=1">');
+      if (setup) { write('<script nonce="' + nonce + '">(' + setup.toString() + ')();</script>'); }
     }
     if (voidTags.has(tag)) { return; }
     for (const child of node.childNodes) { render(child, base, depth + 1); }

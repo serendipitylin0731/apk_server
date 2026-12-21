@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { ApkCache } from './cache';
-import type { LocalApk, LocalState } from './local-apk';
+import type { LocalApk, PageDocument } from './local-apk';
 import { aborted, CacheEntry, cancelled, isCancelled, message, Mode, Progress, Source } from './types';
 import { webviewHtml } from './webview';
 
@@ -31,12 +31,10 @@ function workspaceRoot(source: Source): string {
   throw new Error('请先在 VS Code 中打开一个本地文件夹，用于存储 .apk_server APK 缓存。');
 }
 
-interface PageDocument { state: LocalState; page: string }
 interface LoadedApk {
   sha256: string;
   apk: LocalApk;
-  // Cache only the passive first page. An interactive page is always rebuilt
-  // after explicit consent and a different Webview has its own CSP nonce.
+  // Only reuse the generated HTML in the Webview that owns its CSP nonce.
   home?: { nonce: string; document: PageDocument };
 }
 
@@ -53,26 +51,37 @@ class Preview implements vscode.Disposable {
   private busy = false;
   private error?: string;
   private abort?: AbortController;
+  private catalogAbort?: AbortController;
+  private catalogSequence = 0;
+  private catalogTask = Promise.resolve();
   private queue = Promise.resolve();
   private idleCleanup?: NodeJS.Timeout;
   private generation = 0;
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly output: vscode.OutputChannel) {}
 
+  private clearDocument(): void {
+    this.catalogAbort?.abort();
+    this.catalogAbort = undefined;
+    this.rendered = undefined;
+  }
+
   bind(panel: vscode.WebviewPanel, source: Source): void {
     clearTimeout(this.idleCleanup);
     this.generation++;
     this.abort?.abort(cancelled());
+    this.clearDocument();
     const previous = this.panel;
     this.panel = panel;
     if (previous !== panel) { previous?.dispose(); }
-    this.rendered = undefined; this.error = undefined;
+    this.error = undefined;
     this.nonce = randomBytes(24).toString('base64');
     panel.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')] };
     panel.webview.html = webviewHtml(panel.webview, this.context.extensionUri, this.nonce);
     panel.onDidDispose(() => {
       if (this.panel !== panel) { return; }
-      this.generation++; this.abort?.abort(cancelled()); this.panel = undefined; this.rendered = undefined;
+      this.clearDocument();
+      this.generation++; this.abort?.abort(cancelled()); this.panel = undefined;
       if (this.loaded) { this.loaded.home = undefined; }
       // A quick close/reopen can reuse the archive, but a closed editor should
       // not retain parsed data for the rest of the VS Code session.
@@ -115,17 +124,15 @@ class Preview implements vscode.Disposable {
       case 'mode':
         if (data.mode === 'phone' || data.mode === 'tablet') { this.mode = data.mode; await this.state(); }
         break;
-      case 'localPage':
-      case 'localScripts': {
+      case 'localPage': {
         const local = this.loaded;
         const previous = this.rendered?.state;
         if (this.busy || !local || !previous) { return; }
-        const id = data.command === 'localPage' ? data.id : previous.selected;
+        const id = data.id;
         if (typeof id !== 'string' || !previous.pages.some(page => page.id === id)) { return; }
-        const enabled = data.command === 'localScripts' ? data.enabled === true : previous.scripts;
         this.enqueue(async () => {
           if (this.loaded !== local || !this.rendered) { return; }
-          this.rendered = this.render(local, id, enabled); this.error = undefined;
+          this.rendered = this.render(local, id); this.error = undefined;
           await this.state(); await this.document();
         });
         break;
@@ -149,7 +156,8 @@ class Preview implements vscode.Disposable {
   }
 
   private async select(source: Source, load: boolean): Promise<void> {
-    this.rendered = undefined; this.error = undefined; this.source = source;
+    this.clearDocument();
+    this.error = undefined; this.source = source;
     const root = workspaceRoot(source);
     if (this.root !== root || !this.cache) {
       this.root = root; this.cache = new ApkCache(root); this.loaded = undefined;
@@ -159,10 +167,10 @@ class Preview implements vscode.Disposable {
     if (load) { await this.load(false); }
   }
 
-  private render(local: LoadedApk, id: string, scripts: boolean): PageDocument {
-    if (!scripts && id === local.apk.initial && local.home?.nonce === this.nonce) { return local.home.document; }
-    const document = local.apk.render(id, scripts, this.nonce);
-    if (!scripts && id === local.apk.initial) { local.home = { nonce: this.nonce, document }; }
+  private render(local: LoadedApk, id: string): PageDocument {
+    if (id === local.apk.initial && local.home?.nonce === this.nonce) { return local.home.document; }
+    const document = local.apk.render(id, this.nonce);
+    if (id === local.apk.initial) { local.home = { nonce: this.nonce, document }; }
     return document;
   }
 
@@ -170,8 +178,9 @@ class Preview implements vscode.Disposable {
     const source = this.source, cache = this.cache, panel = this.panel;
     if (!source || !cache || !panel) { return; }
     if (!vscode.workspace.isTrusted) { throw new Error('请先信任当前工作区，再加载 APK 预览。'); }
+    this.clearDocument();
     const controller = new AbortController(); this.abort = controller;
-    this.rendered = undefined; this.busy = true; this.error = undefined;
+    this.busy = true; this.error = undefined;
     await this.state();
     try {
       await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'APK Preview', cancellable: true }, async (reporter, token) => {
@@ -195,14 +204,14 @@ class Preview implements vscode.Disposable {
             aborted(controller.signal);
             this.loaded = { sha256: entry.sha256, apk };
           }
-          this.rendered = this.render(this.loaded, this.loaded.apk.initial, false);
+          this.rendered = this.render(this.loaded, this.loaded.apk.initial);
         } finally { subscription.dispose(); }
       });
     } finally {
       this.busy = false; this.abort = undefined;
       if (this.panel === panel) {
         this.history = await cache.list();
-        await this.state(); await this.document();
+        await this.state(); await this.document(force);
       }
     }
   }
@@ -214,16 +223,40 @@ class Preview implements vscode.Disposable {
       history: this.history.map(entry => ({ id: entry.id, name: entry.source.name, bytes: entry.bytes, lastAccess: entry.lastAccess, current: entry.source.uri === this.source?.uri })) });
   }
 
-  private async document(): Promise<void> {
-    if (this.rendered) { await this.panel?.webview.postMessage({ type: 'localDocument', page: this.rendered.page, scripts: this.rendered.state.scripts }); }
+  private async document(refresh = false): Promise<void> {
+    const { panel, rendered, root } = this;
+    if (!panel || !rendered || !root) { return; }
+    this.catalogAbort?.abort();
+    const catalogId = rendered.stationCatalog ? ++this.catalogSequence : undefined;
+    const sent = await panel.webview.postMessage({ type: 'localDocument', page: rendered.page,
+      scripts: rendered.state.kind === 'web', catalogId });
+    if (!sent || catalogId === undefined || catalogId !== this.catalogSequence || this.panel !== panel || this.rendered !== rendered) { return; }
+    // Load the catalog independently so slow networks never delay the page.
+    const controller = new AbortController();
+    this.catalogAbort = controller;
+    this.catalogTask = this.sendCatalog(panel, root, catalogId, refresh, controller.signal).catch(error => {
+      if (!controller.signal.aborted) { this.output.appendLine(message(error)); }
+    });
+  }
+
+  private async sendCatalog(panel: vscode.WebviewPanel, root: string, catalogId: number, refresh: boolean, signal: AbortSignal): Promise<void> {
+    const { loadStationCatalog } = await import('./rail-catalog');
+    const result = await loadStationCatalog(root, refresh, signal).catch(() => {
+      const error = '无法读取 12306 车站目录，请检查宿主机网络后重新加载预览。';
+      return { error, notice: error };
+    });
+    if (!signal.aborted && this.panel === panel && this.rendered?.stationCatalog && catalogId === this.catalogSequence) {
+      await panel.webview.postMessage({ type: 'stationCatalog', catalogId, ...result });
+    }
   }
 
   dispose(): void {
     clearTimeout(this.idleCleanup);
+    this.clearDocument();
     this.generation++; this.abort?.abort(cancelled()); this.panel = undefined;
-    this.rendered = undefined; this.loaded = undefined; this.cache = undefined; this.root = undefined;
+    this.loaded = undefined; this.cache = undefined; this.root = undefined;
   }
-  shutdown(): Promise<void> { this.dispose(); return this.queue; }
+  async shutdown(): Promise<void> { this.dispose(); await this.queue; await this.catalogTask; }
 }
 
 async function askUrl(): Promise<Source | undefined> {

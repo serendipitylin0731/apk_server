@@ -11,11 +11,12 @@ import type { LocalState } from '../src/local-apk';
 import { zip } from './helpers';
 
 interface State { type: 'state'; engine: string; ready: boolean; mode: string; local?: LocalState; source?: {name: string}; error?: string }
-interface Document { type: 'localDocument'; page: string; scripts: boolean }
-type Message = State | Document | { type: 'progress' };
+interface Document { type: 'localDocument'; page: string; scripts: boolean; catalogId?: number }
+interface Catalog { type: 'stationCatalog'; catalogId: number; catalog?: {station_count: number}; error?: string }
+type Message = State | Document | Catalog | { type: 'progress' };
 const file = (fsPath: string) => ({ fsPath, path: fsPath, scheme: 'file', toString: () => pathToFileURL(fsPath).href });
 
-test('default custom editor loads packaged web pages locally, preserves orientation and resets script permissions for each APK', async t => {
+test('custom editor starts scripts on load and APK changes, preserves orientation and scopes station responses to one page', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-local-editor-'));
   t.after(() => fs.rm(root, { force: true, recursive: true }));
   const manifest = (label: string) => `<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="example.local" android:versionName="1.2"><application android:label="${label}"/></manifest>`;
@@ -26,11 +27,21 @@ test('default custom editor loads packaged web pages locally, preserves orientat
   });
   const first = file(path.join(root, 'first.apk')), second = file(path.join(root, 'second.apk')), native = file(path.join(root, 'native.apk'));
   await fs.writeFile(first.fsPath, zip({ 'AndroidManifest.xml': manifest('First'), 'assets/chaquopy/app.imy': nested }));
-  await fs.writeFile(second.fsPath, zip({ 'AndroidManifest.xml': manifest('Second'), 'assets/www/index.html': '<main>Second page</main>' }));
+  await fs.writeFile(second.fsPath, zip({ 'AndroidManifest.xml': manifest('Second'),
+    'assets/www/index.html': '<main>Second page</main><script>secondApp()</script>' }));
   await fs.writeFile(native.fsPath, zip({ 'AndroidManifest.xml': manifest('Native'), 'lib/arm64-v8a/libsample.so': 'fixture' }));
+  const rail = file(path.join(root, 'rail.apk'));
+  await fs.writeFile(rail.fsPath, zip({
+    'AndroidManifest.xml': manifest('Rail').replace('example.local', 'com.ticketplan.rail'),
+    'assets/chaquopy/app.imy': zip({
+      'demo/web/index.html': '<main>Station picker</main><script src="/app.js" defer></script>',
+      'demo/web/app.js': 'fetch("/api/live/catalog");',
+      'demo/web/help.html': '<main>Rail help</main>'
+    })
+  }));
 
   const messages: Message[] = [];
-  const dialogFiles = [second, native];
+  const dialogFiles = [second, rail, native];
   const disposable = { dispose() {} };
   let provider!: vscode.CustomReadonlyEditorProvider;
   let receive!: (data: Record<string, unknown>) => void;
@@ -79,6 +90,9 @@ test('default custom editor loads packaged web pages locally, preserves orientat
     const doc = await provider.openCustomDocument(first as unknown as vscode.Uri, { backupId: undefined, untitledDocumentData: undefined }, token);
     await provider.resolveCustomEditor(doc, panel as unknown as vscode.WebviewPanel, token);
     assert.match(panel.webview.html, /data-engine="local"/);
+    assert.doesNotMatch(panel.webview.html, /local-scripts|type="checkbox"/);
+    assert.match(panel.webview.html, /frame-src about:; connect-src https: http: wss: ws:;/);
+    assert.match(panel.webview.html, /base-uri about:;/);
 
     const next = async <K extends Message['type']>(type: K, matches: (value: Extract<Message, {type: K}>) => boolean,
       command?: Record<string, unknown>): Promise<Extract<Message, {type: K}>> => {
@@ -101,26 +115,56 @@ test('default custom editor loads packaged web pages locally, preserves orientat
     assert.equal(initial.ready, false);
 
     const home = await next('localDocument', d => d.page.includes('Nested home'), { command: 'load' });
-    assert.equal(home.scripts, false);
-    assert.doesNotMatch(home.page, /packaged script/);
+    assert.equal(home.scripts, true);
+    assert.match(home.page, /packaged script/);
+    assert.equal(home.catalogId, undefined);
     const loaded = await next('state', s => s.ready && s.local?.title === 'First');
     const { openLocalApk } = require('../src/local-apk') as typeof import('../src/local-apk');
     const parsed = t.mock.method(require('../src/local-apk') as typeof import('../src/local-apk'), 'openLocalApk', openLocalApk);
     const again = await next('localDocument', d => d.page.includes('Nested home'), { command: 'load' });
     assert.equal(again.page, home.page);
-    assert.equal(parsed.mock.callCount(), 0, 'unchanged APK reuses the parsed bundle and passive home page');
+    assert.equal(parsed.mock.callCount(), 0, 'unchanged APK reuses the parsed bundle and home page');
     const help = loaded.local!.pages.find(p => p.label.endsWith('help.html'));
     assert.ok(help);
     const documentCount = messages.filter(m => m.type === 'localDocument').length;
     await next('state', s => s.mode === 'tablet', { command: 'mode', mode: 'tablet' });
     assert.equal(messages.filter(m => m.type === 'localDocument').length, documentCount);
     await next('localDocument', d => d.page.includes('Nested help'), { command: 'localPage', id: help.id });
-    await next('localDocument', d => d.page.includes('Nested home'), { command: 'localPage', id: loaded.local!.selected });
-    const active = await next('localDocument', d => d.scripts, { command: 'localScripts', enabled: true });
+    const active = await next('localDocument', d => d.page.includes('Nested home'), { command: 'localPage', id: loaded.local!.selected });
     assert.match(active.page, /packaged script/);
     const switched = await next('localDocument', d => d.page.includes('Second page'), { command: 'choose' });
-    assert.equal(switched.scripts, false);
+    assert.equal(switched.scripts, true);
+    assert.match(switched.page, /secondApp\(\)/);
+
+    const catalogModule = require('../src/rail-catalog') as typeof import('../src/rail-catalog');
+    const respond: typeof catalogModule.loadStationCatalog = async () => ({
+      catalog: catalogModule.parseStationCatalog("var station_names='@bjn|北京南|VNP|beijingnan|bjn|1|0357|北京|||';"), notice: ''
+    });
+    const getCatalog = t.mock.method(catalogModule, 'loadStationCatalog', respond);
+    const picker = await next('localDocument', d => d.page.includes('Station picker'), { command: 'choose' });
+    assert.ok(picker.catalogId);
+    assert.match(picker.page, /apkPreview\.stations/);
+    assert.ok(picker.page.indexOf('apkPreview.stations') < picker.page.indexOf('fetch("/api/live/catalog")'));
+    const catalog = await next('stationCatalog', m => m.catalogId === picker.catalogId);
+    assert.equal(catalog.catalog?.station_count, 1);
+    const railHelp = await next('localDocument', d => d.page.includes('Rail help'), { command: 'localPage', id: 'web:help.html' });
+    assert.equal(railHelp.catalogId, undefined);
+    assert.doesNotMatch(railHelp.page, /apkPreview.stations/);
+    assert.equal(getCatalog.mock.callCount(), 1);
+
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    getCatalog.mock.mockImplementationOnce(async () => {
+      await pending;
+      throw new Error('late response');
+    });
+    const back = await next('localDocument', d => d.page.includes('Station picker'), { command: 'localPage', id: 'web:index.html' });
+    assert.notEqual(back.catalogId, picker.catalogId);
     const info = await next('state', s => s.ready && s.local?.kind === 'info', { command: 'choose' });
+    assert.equal(getCatalog.mock.calls[1].arguments[2].aborted, true);
+    finish();
+    await sleep(0);
+    assert.equal(messages.filter(m => m.type === 'stationCatalog').length, 1);
     assert.equal(info.local?.packageName, 'example.local');
     assert.equal(info.local?.title, 'Native');
     assert.match(info.local!.detail, /arm64-v8a/);

@@ -6,7 +6,7 @@ const { createRequire } = require('node:module');
 const { pipeline } = require('node:stream/promises');
 const yauzl = require('yauzl');
 
-const extensionModules = ['extension', 'local-apk', 'apk-archive', 'apk-layout', 'apk-resources', 'apk-web', 'cache', 'io', 'types', 'webview', 'zip'];
+const extensionModules = ['extension', 'local-apk', 'apk-archive', 'apk-layout', 'apk-resources', 'apk-web', 'rail-catalog', 'cache', 'io', 'types', 'webview', 'zip'];
 const mediaFiles = ['media/preview.js', 'media/preview.css', 'media/icon.png'];
 const runtimeDependencies = ['@xmldom/xmldom', 'parse5', 'yauzl'];
 const required = ['extension.vsixmanifest', '[Content_Types].xml', 'extension/package.json', 'extension/readme.md',

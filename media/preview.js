@@ -17,27 +17,32 @@
   };
   for (const [id, command] of Object.entries({ load: 'load', reload: 'reload', choose: 'choose', url: 'url', cancel: 'cancel', logs: 'logs' })) $(id).addEventListener('click', () => send(command));
   for (const mode of ['phone', 'tablet']) $(mode).addEventListener('click', () => send('mode', { mode }));
-  const content = $('local-content'), select = $('local-page'), scripts = $('local-scripts');
+  const content = $('local-content'), select = $('local-page');
   const details = $('package-details');
   const heading = $('empty').querySelector('h2'), description = $('empty').querySelector('p');
   const initialHeading = heading.textContent, initialDescription = description.textContent;
   select.addEventListener('change', () => send('localPage', { id: select.value }));
-  scripts.addEventListener('change', () => {
-    if (!scripts.checked) content.replaceChildren(); // Stop the active document immediately.
-    send('localScripts', { enabled: scripts.checked });
-  });
+  let stationFrame;
+  function clearDocument() {
+    content.replaceChildren();
+    stationFrame = undefined;
+  }
+  function updateDetail() {
+    $('local-detail').textContent = [stationFrame?.notice, $('local-detail').dataset.description].filter(Boolean).join(' ');
+  }
   function updateResource(data) {
     const item = data.local;
     const loaded = ready && !!item;
     const hasPage = loaded && item.kind !== 'info';
     const info = loaded && item.kind === 'info';
-    if (!hasPage) content.replaceChildren();
+    if (!hasPage) clearDocument();
     $('device').hidden = !hasPage;
     $('empty').hidden = hasPage;
     heading.textContent = info ? (item.title || '安装包信息') : initialHeading;
     description.textContent = info ? item.detail : initialDescription;
     $('local-detail').hidden = !hasPage || !item.detail;
-    $('local-detail').textContent = hasPage ? item.detail : '';
+    $('local-detail').dataset.description = hasPage ? item.detail : '';
+    updateDetail();
     $('app-info').textContent = hasPage ? item.title : '';
     details.hidden = !loaded;
     details.replaceChildren();
@@ -54,25 +59,36 @@
       select.replaceChildren(...pages.map(p => new Option(p.label, p.id)));
     }
     if (loaded) select.value = item.selected;
-    const web = hasPage && item.kind === 'web';
-    $('local-tools').hidden = !web && pages.length <= 1;
-    $('local-page-field').hidden = pages.length <= 1;
-    $('local-script-field').hidden = !web;
-    scripts.checked = web && item.scripts;
-    scripts.disabled = busy || !web;
+    $('local-tools').hidden = pages.length <= 1;
     select.disabled = busy || !loaded;
   }
   function showDocument(data) {
     if (typeof data.page !== 'string' || typeof data.scripts !== 'boolean') return;
-    if (!data.page) { content.replaceChildren(); return; }
+    clearDocument();
+    if (!data.page) return;
     const frame = document.createElement('iframe');
     frame.title = '安装包内的页面';
     frame.referrerPolicy = 'no-referrer';
-    frame.setAttribute('sandbox', data.scripts ? 'allow-scripts' : '');
-    // Changing sandbox flags on a live frame does not revoke its current
-    // document's permissions. Always replace the browsing context instead.
+    // Let packaged submit handlers run. Both CSPs block form navigation.
+    frame.setAttribute('sandbox', data.scripts ? 'allow-scripts allow-forms' : '');
+    if (data.catalogId !== undefined) {
+      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
+      stationFrame = { id: data.catalogId, frame, loaded, notice: '正在加载车站目录…' };
+    }
+    updateDetail();
     frame.srcdoc = data.page;
-    content.replaceChildren(frame);
+    content.appendChild(frame);
+  }
+  async function deliverCatalog(data) {
+    const target = stationFrame;
+    if (!target || target.id !== data.catalogId) return;
+    await target.loaded;
+    if (target !== stationFrame) return;
+    target.notice = data.notice;
+    updateDetail();
+    // The isolated frame has an opaque origin. Only send public station data
+    // to the exact frame that requested it, never forward VS Code messages.
+    target.frame.contentWindow.postMessage({ type: 'apkPreview.stations', catalog: data.catalog, error: data.error }, '*');
   }
   window.addEventListener('message', event => {
     // VS Code's webview shell forwards messages from the webview's own origin.
@@ -111,6 +127,8 @@
       else { $('progress').removeAttribute('value'); $('transferred').textContent = data.transfer ? `${size(data.transfer.received)} · 总大小未知` : ''; }
     } else if (data.type === 'localDocument') {
       showDocument(data);
+    } else if (data.type === 'stationCatalog') {
+      void deliverCatalog(data);
     }
   });
   send('ready');

@@ -2,7 +2,7 @@
 * { box-sizing: border-box; } [hidden] { display: none !important; }
 body { margin: 0; color: var(--vscode-foreground); background: var(--vscode-editor-background); font: 13px var(--vscode-font-family, sans-serif); }
 button { font: inherit; } button { cursor: pointer; padding: 9px 13px; color: var(--vscode-foreground); background: var(--vscode-button-secondaryBackground, #313746); border: 1px solid transparent; border-radius: 6px; }
-button:hover { filter: brightness(1.15); } button:disabled { opacity: .45; cursor: default; } button:focus-visible, #local-page:focus-visible, #local-scripts:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
+button:hover { filter: brightness(1.15); } button:disabled { opacity: .45; cursor: default; } button:focus-visible, #local-page:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 header { display: flex; justify-content: space-between; align-items: center; padding: 10px 20px; border-bottom: 1px solid var(--border); }
 .brand { display: flex; gap: 12px; align-items: center; } .brand strong { font-size: 18px; letter-spacing: -.4px; } small { display: block; color: var(--muted); line-height: 1.6; } .brand small { margin-top: 3px; }
 .logo { display: block; flex: none; border-radius: 9px; }
@@ -35,7 +35,6 @@ main { display: grid; grid-template-columns: clamp(210px, 21vw, 270px) minmax(0,
 #local-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; padding: 8px 0 0; }
 #local-tools label { color: var(--muted); display: inline-flex; align-items: center; gap: 6px; font-size: 12px; max-width: 100%; }
 #local-page { max-width: min(46vw, 36em); min-width: 0; color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background); border: 1px solid var(--border); border-radius: 4px; font: inherit; padding: 4px; }
-#local-scripts { accent-color: var(--accent); }
 #package-details { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 5px 8px; font-size: 11px; line-height: 1.55; margin: 15px 0 0; }
 #package-details dt, #local-detail { color: var(--muted); }
 #package-details dd { margin: 0; overflow-wrap: anywhere; user-select: text; }

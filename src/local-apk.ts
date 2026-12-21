@@ -8,11 +8,12 @@ const mib = 1024 ** 2;
 interface Page { id: string; label: string }
 export interface LocalState {
   kind: 'web' | 'layout' | 'info'; title: string; packageName: string; version: string; activity: string;
-  detail: string; pages: Page[]; selected: string; scripts: boolean;
+  detail: string; pages: Page[]; selected: string;
 }
+export interface PageDocument { state: LocalState; page: string; stationCatalog?: boolean }
 export interface LocalApk {
   initial: string;
-  render(id: string, scripts: boolean, nonce: string): { state: LocalState; page: string };
+  render(id: string, nonce: string): PageDocument;
 }
 
 function launcher(application?: ApkXmlNode): string {
@@ -110,24 +111,27 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
     else { pages.push(...web.pages); }
     const initial = pages[0]?.id ?? '';
     const webBuilder = web.pages.length ? (await import('./apk-web')).buildApkWebPage : undefined;
-    return { initial, render(id, scripts, nonce) {
+    const stationSetup = inPythonBundle && pkg === 'com.ticketplan.rail' && web.files.get('app.js')?.includes('/api/live/catalog')
+      ? (await import('./rail-catalog')).installStationCatalog : undefined;
+    return { initial, render(id, nonce) {
       if (id && !pages.some(page => page.id === id)) { throw new Error('选中的 APK 资源不存在。'); }
       const kind = id.startsWith('web:') ? 'web' : id.startsWith('layout:') ? 'layout' : 'info';
-      const enabled = kind === 'web' && scripts;
+      const setup = id === 'web:index.html' ? stationSetup : undefined;
       let detail = info, page = '';
       try {
         if (kind === 'web') {
-          detail = (inPythonBundle ? '来自 Chaquopy 应用包的网页。Python 后端和 Android 原生接口需要 Android 环境。' : '来自 APK 的本地网页。联网请求和 Android 原生接口在此模式下不可用。');
-          page = webBuilder!(id.slice(4), web.files, nonce, enabled);
+          detail = setup ? '可搜索和选择车站。行程规划需要应用内的 Python 服务。'
+            : '包内网页脚本自动运行，可通过宿主机联网。';
+          page = webBuilder!(id.slice(4), web.files, nonce, setup);
         } else if (kind === 'layout') {
           detail = '按 APK 内的 XML 近似呈现布局。控件事件、业务数据和运行时生成的界面需要 Android 环境。';
           page = buildApkLayout(layouts.get(id.slice(7))!, table, nonce);
         }
       } catch (error) {
         return { state: { ...meta, kind: 'info', detail: '此资源无法呈现。' + (error instanceof Error ? error.message : String(error)),
-          pages, selected: id, scripts: false }, page: '' };
+          pages, selected: id }, page: '' };
       }
-      return { state: { ...meta, kind, detail: [detail, ...notes].join(' '), pages, selected: id, scripts: enabled }, page };
+      return { state: { ...meta, kind, detail: [detail, ...notes].join(' '), pages, selected: id }, page, stationCatalog: !!setup };
     } };
   } finally { nested?.close(); apk.close(); }
 }
