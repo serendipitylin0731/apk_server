@@ -1,0 +1,7 @@
+[
+  "LICENSE.txt", "python.exe", "python3.dll", "python313.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+  "DLLs/_asyncio.pyd", "DLLs/_bz2.pyd", "DLLs/_ctypes.pyd", "DLLs/_decimal.pyd", "DLLs/_elementtree.pyd",
+  "DLLs/_hashlib.pyd", "DLLs/_lzma.pyd", "DLLs/_overlapped.pyd", "DLLs/_queue.pyd", "DLLs/_socket.pyd",
+  "DLLs/_ssl.pyd", "DLLs/_uuid.pyd", "DLLs/_zoneinfo.pyd", "DLLs/pyexpat.pyd", "DLLs/select.pyd",
+  "DLLs/unicodedata.pyd", "DLLs/libcrypto-3-x64.dll", "DLLs/libffi-8.dll", "DLLs/libssl-3-x64.dll", "DLLs/zlib1.dll"
+]

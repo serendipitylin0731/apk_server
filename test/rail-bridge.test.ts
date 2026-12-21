@@ -42,7 +42,7 @@ test('only the matching app, version and entry can attach Python, never sending 
     assert.ok(result && 'unavailable' in result);
   }
   const app = await read(pkg, '3.13', true);
-  if (process.platform === 'linux' && process.arch === 'x64') {
+  if (['linux', 'win32'].includes(process.platform) && process.arch === 'x64') {
     assert.ok(app && 'requirements' in app);
     assert.deepEqual(app.requirements, requirements);
     assert.ok(app.timetable);
@@ -53,6 +53,9 @@ test('startup checks available memory and never treats free swap as available RA
   assert.throws(() => checkServiceMemory('MemFree: 8192000 kB\nSwapFree: 8192000 kB'), /512 MiB/);
   assert.throws(() => checkServiceMemory('MemAvailable: 524287 kB\nSwapFree: 8192000 kB'), /512 MiB/);
   assert.doesNotThrow(() => checkServiceMemory('MemAvailable:    524288 kB\nSwapFree: 0 kB'));
+  assert.throws(() => checkServiceMemory(NaN), /512 MiB/);
+  assert.throws(() => checkServiceMemory(512 * 1024 ** 2 - 1), /512 MiB/);
+  assert.doesNotThrow(() => checkServiceMemory(512 * 1024 ** 2));
 });
 
 test('the port forwards the real estimate, job and stop requests, preserving headers, errors and ordering', async t => {

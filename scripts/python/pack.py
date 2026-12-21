@@ -1,6 +1,7 @@
-"""Build the Linux service runtime from a pinned CPython distribution."""
+"""Package the Linux and Windows runtimes with a shared standard library."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +18,8 @@ BUILD = "20261215"
 FILENAME = f"cpython-{VERSION}%2B{BUILD}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 URL = f"https://github.com/astral-sh/python-build-standalone/releases/download/{BUILD}/{FILENAME}"
 SHA256 = "ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7"
+WINDOWS_URL = URL.replace("unknown-linux-gnu", "pc-windows-msvc")
+WINDOWS_SHA256 = "8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932"
 NOTICES = f"https://codeload.github.com/astral-sh/python-build-standalone/tar.gz/refs/tags/{BUILD}"
 NOTICES_SHA256 = "05b0f102c23732e11ebeab2a65e5e16c378cd786eaf59c4337772ec15f023fb0"
 LIB = "python/lib/python3.13/"
@@ -29,9 +32,9 @@ def verified(file, digest):
         return hashlib.file_digest(stream, "sha256").hexdigest() == digest
 
 
-def archive(name, url, digest):
+def archive(name, url, digest, cache_variable="APK_PREVIEW_BUILD_CACHE"):
     # Only the release builder downloads Python. Product installs are offline.
-    cache = Path(os.environ.get("APK_PREVIEW_BUILD_CACHE", ROOT / ".apk_server" / "build"))
+    cache = Path(os.environ.get(cache_variable) or os.environ.get("APK_PREVIEW_BUILD_CACHE", ROOT / ".apk_server" / "build"))
     cache.mkdir(parents=True, exist_ok=True)
     target = cache / name
     if not verified(target, digest):
@@ -46,6 +49,24 @@ def archive(name, url, digest):
                 raise ValueError("CPython archive SHA-256 mismatch")
             temp.replace(target)
     return target
+
+
+def package_windows(target):
+    source = archive(f"python-{VERSION}-win.tar.gz", WINDOWS_URL, WINDOWS_SHA256, "APK_PREVIEW_WINDOWS_BUILD_CACHE")
+    windows = target / "windows"
+    (windows / "DLLs").mkdir(parents=True)
+    files = set(json.loads(Path(__file__).with_name("windows-files.json").read_text()))
+    with tarfile.open(source, "r|gz") as tar:
+        for item in tar:
+            name = item.name.removeprefix("python/")
+            if item.isfile() and name in files:
+                with (windows / name).open("xb") as output:
+                    shutil.copyfileobj(tar.extractfile(item), output)
+                files.remove(name)
+    if files:
+        raise ValueError(f"Windows runtime is incomplete: {sorted(files)}")
+    (windows / "python313._pth").write_bytes(b"..\\lib\\python313.zip\r\nDLLs\r\n.\r\n")
+    shutil.copyfile(Path(__file__).with_name("win_sandbox.py"), windows / "win_sandbox.py")
 
 
 def package_python(target):
@@ -82,6 +103,7 @@ def package_python(target):
                 out.write(b"\n" + item.name.encode() + b"\n\n" + tar.extractfile(item).read())
     (target / "SOURCE.txt").write_text(
         f"CPython {VERSION} from python-build-standalone\n{URL}\nSHA-256 {SHA256}\n"
+        f"{WINDOWS_URL}\nSHA-256 {WINDOWS_SHA256}\n"
         f"Distribution notices: {NOTICES}\nSHA-256 {NOTICES_SHA256}\n"
         "The standard library is repackaged for APK Preview with precompiled startup modules.\n"
     )
@@ -93,6 +115,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         runtime = Path(temp) / "python"
         package_python(runtime)
+        package_windows(runtime)
         subprocess.run([
             "cc", "-std=c11", "-O2", "-fPIC", "-shared", "-s", "-fno-ident",
             "-Wl,-z,relro,-z,now,-z,noexecstack,--build-id=none",

@@ -31,8 +31,8 @@ function webPriority(file: string): number {
 }
 
 async function readRailService(apk: ApkArchive, nested: ApkArchive, app: Buffer, signal?: AbortSignal): Promise<RailApplication> {
-  if (process.platform !== 'linux' || process.arch !== 'x64') {
-    return { unavailable: '行程服务需要 Linux x64 扩展宿主。Windows 可在已有的 WSL 工作区中使用。' };
+  if (!['linux', 'win32'].includes(process.platform) || process.arch !== 'x64') {
+    return { unavailable: '行程服务需要 Windows x64 或 Linux x64 扩展宿主。' };
   }
   if (!nested.size('ticket_plan_mobile/runtime.pyc')) { return { unavailable: '此版本没有可识别的行程服务入口。' }; }
   try {

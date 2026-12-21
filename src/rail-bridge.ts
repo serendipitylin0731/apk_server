@@ -1,4 +1,5 @@
 import { loadStationCatalog } from './rail-catalog';
+import { delay } from './io';
 import { downloadRail, downloadTimetable, stationUrl, timetableUrl } from './rail-network';
 import type { PythonService } from './python-service';
 import { ServiceError } from './types';
@@ -28,7 +29,7 @@ export class RailBridge {
   private service?: PythonService;
   private notice = '';
   private active = 0;
-  private lastRail = 0;
+  private nextRail = 0;
   private lastTimetable = 0;
 
   constructor(private readonly app: RailApplication, private readonly runtime: string,
@@ -58,15 +59,18 @@ export class RailBridge {
         const { PythonService } = await import('./python-service');
         signal.throwIfAborted();
         const bundle = this.app;
-        this.service ??= new PythonService(this.runtime, bundle, async (url, headers, cancel) => {
+        this.service ??= new PythonService(this.runtime, this.root, bundle, async (url, headers, cancel) => {
           const now = Date.now();
           if (bundle.timetable && url === timetableUrl) {
             if (now - this.lastTimetable < 10_000) { throw new Error('rate limit'); }
             this.lastTimetable = now;
             return downloadTimetable(cancel);
           }
-          if (now - this.lastRail < 200) { throw new Error('rate limit'); }
-          this.lastRail = now;
+          // A route search and the station picker can ask for data together.
+          // Space these requests instead of turning a small burst into an error.
+          const slot = Math.max(now, this.nextRail);
+          this.nextRail = slot + 200;
+          if (slot > now) { await delay(slot - now, cancel); }
           if (url !== stationUrl) { return downloadRail(url, headers, cancel); }
           const { source } = await this.catalog(cancel);
           return { status: 200, headers: [['content-type', 'application/javascript']], body: Buffer.from(source) };

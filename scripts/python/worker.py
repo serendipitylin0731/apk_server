@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import queue
-import resource
 import socket
 import socketserver
 import sys
@@ -22,6 +21,11 @@ import time
 import urllib.request
 import urllib.response
 import zipfile
+
+if os.name == "nt":
+    import win_sandbox
+else:
+    import resource
 
 
 MiB = 1024**2
@@ -42,6 +46,14 @@ def send(**message):
 def isolate():
     if sys.version_info[:2] != (3, 13) or not sys.flags.isolated or not sys.flags.no_site:
         raise RuntimeError("interpreter")
+    threading.stack_size(1024 * 1024)
+    time.localtime()
+    if os.name == "nt":
+        try:
+            win_sandbox.lockdown()
+        except Exception:
+            raise RuntimeError("isolation windows") from None
+        return
     for kind, limit in (
         (resource.RLIMIT_AS, 224 * MiB), (resource.RLIMIT_FSIZE, 24 * MiB),
         (resource.RLIMIT_NOFILE, 64), (resource.RLIMIT_CPU, 180), (resource.RLIMIT_CORE, 0),
@@ -52,8 +64,6 @@ def isolate():
         os.close(3)
     os.nice(15)
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
-    threading.stack_size(1024 * 1024)
-    time.localtime()
     library = Path(__file__).resolve().parent / "lib"
     try:
         restrict = ctypes.CDLL(None).restrict_apk_service
@@ -81,7 +91,8 @@ def unpack(encoded, folder):
             if info.is_dir() or name.suffix.lower() in {".so", ".pyd", ".dll", ".exe"}:
                 continue
             total += info.file_size
-            if (name.is_absolute() or ".." in name.parts or "\\" in info.filename or
+            if (name.is_absolute() or ".." in name.parts or "\\" in info.filename or ":" in info.filename or
+                    (os.name == "nt" and any(os.path.isreserved(part) for part in name.parts)) or
                     len(name.parts) > 18 or len(info.filename) > 512 or
                     info.file_size > 4 * MiB or total > 16 * MiB):
                 raise ValueError("package bounds")
@@ -120,6 +131,15 @@ def https_open(_handler, request):
     return result
 
 
+class HostHTTPSHandler(urllib.request.HTTPSHandler):
+    # HTTPS and certificate validation are handled by the host. Initializing a
+    # second SSL context here would require access to Windows certificate stores.
+    def __init__(self, debuglevel=0):
+        urllib.request.AbstractHTTPHandler.__init__(self, debuglevel)
+
+    https_open = https_open
+
+
 class Exchange:
     """A single HTTP/1.0 request and response for the packaged request handler."""
 
@@ -156,28 +176,56 @@ class PipeServer(http.server.ThreadingHTTPServer):
             raise ValueError("non-local application server")
         socketserver.BaseServer.__init__(self, address, handler)
         self.server_name, self.server_port = address
+        self.timetable_lock = threading.Lock()
 
     def serve_forever(self):
         while True:
             self.process_request(incoming.get(), ("127.0.0.1", 0))
 
+    def prepare_timetable(self, runtime, manual):
+        # The legacy APK refreshes at startup, then loads the same large JSON
+        # to list its datasets. Keep the main pipe loop free for its download.
+        refresh = getattr(runtime, "_refresh_thread", None)
+        if isinstance(refresh, threading.Thread):
+            refresh.join(timeout=40)
+            if refresh.is_alive():
+                raise TimeoutError("timetable refresh")
+        if manual or refresh is not None:
+            gc.collect()
+            if os.name != "nt":
+                ctypes.CDLL(None).malloc_trim(0)
+
     def process_request_thread(self, request, client_address):
         try:
-            # Older releases build a large timetable twice on first launch.
-            # Let the APK's refresh finish before it caches the first snapshot.
-            # The main pipe loop must remain free to deliver the download.
-            if request["path"] == "/api/datasets":
-                refresh = getattr(sys.modules["ticket_plan_mobile.runtime"], "_refresh_thread", None)
-                if isinstance(refresh, threading.Thread):
-                    refresh.join(timeout=40)
-                    gc.collect()
-                    ctypes.CDLL(None).malloc_trim(0)
             exchange = Exchange(request)
-            self.finish_request(exchange, client_address)
+            route = request["path"].partition("?")[0]
+            runtime = sys.modules["ticket_plan_mobile.runtime"]
+            if (getattr(runtime, "_community_data", None) is not None and
+                    route in {"/api/datasets", "/api/stations", "/api/community/refresh"}):
+                with self.timetable_lock:
+                    self.prepare_timetable(runtime, route == "/api/community/refresh")
+                    self.finish_request(exchange, client_address)
+            else:
+                self.finish_request(exchange, client_address)
             status, body = exchange.response()
             send(type="reply", id=request["id"], status=status, body=body)
         except Exception as error:
             send(type="failure", id=request["id"], error=type(error).__name__)
+
+
+def compact_timetable_json():
+    # The older APK writes pretty-printed UTF-8. json.load then allocates
+    # several full copies while decoding and normalizing newlines on Windows.
+    # Compact, ASCII-escaped JSON retains every value and fits a one-byte str.
+    original = json.dump
+
+    def write(document, stream, *args, **options):
+        metadata = document.get("metadata") if isinstance(document, dict) else None
+        if isinstance(metadata, dict) and metadata.get("source") == "community static GTFS":
+            options.update(ensure_ascii=True, indent=None, separators=(",", ":"))
+        return original(document, stream, *args, **options)
+
+    json.dump = write
 
 
 def start():
@@ -194,8 +242,10 @@ def start():
     # Ordinary print calls from the app must not corrupt the pipe protocol.
     sys.stdout = sys.stderr
     http.server.ThreadingHTTPServer = PipeServer
-    urllib.request.HTTPSHandler.https_open = https_open
+    urllib.request.HTTPSHandler = HostHTTPSHandler
     from ticket_plan_mobile import runtime
+    if hasattr(runtime, "_community_data"):
+        compact_timetable_json()
     runtime.start(str(Path.cwd() / "files"))
     send(type="ready")
     while line := sys.stdin.buffer.readline(6 * MiB):

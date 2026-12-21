@@ -10,17 +10,51 @@ type Download = (url: string, headers: unknown, signal: AbortSignal) => Promise<
 interface Pending { resolve: (reply: RailReply) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
 const mib = 1024 ** 2;
 const stopped = '行程服务已停止，请重新加载预览。';
-const isolation = '无法启用行程服务隔离。请使用支持 Landlock ABI 3 和 seccomp 的 Linux x64 系统。';
+const windows = process.platform === 'win32';
+const isolation = windows
+  ? '无法启用 Windows 受限令牌或作业对象。请在本地 NTFS 工作区中加载预览。'
+  : '无法启用行程服务隔离。请使用支持 Landlock ABI 3 和 seccomp 的 Linux x64 系统。';
 
-export function checkServiceMemory(meminfo: string): void {
-  const available = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo);
-  if (!available || Number(available[1]) < 512 * 1024) {
+export function checkServiceMemory(meminfo: string | number): void {
+  const available = typeof meminfo === 'number' ? meminfo
+    : Number(/^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)?.[1]) * 1024;
+  if (!Number.isSafeInteger(available) || available < 512 * mib) {
     throw new ServiceError('当前可用内存不足 512 MiB 或无法确认余量，已暂停启动行程服务。请释放内存后重新加载。');
   }
 }
 
-// One private process per active application page. Only the trusted bootstrap
-// runs before the process has entered its filesystem and syscall sandbox.
+async function scratchParent(workspace: string): Promise<string> {
+  if (windows) {
+    // Never fall back to the Windows user profile or TEMP. The APK and its
+    // unpacked service modules should stay on the same local volume.
+    const parent = path.join(await fs.realpath(workspace), '.apk_server');
+    if (!/^[a-z]:\\/i.test(parent)) { throw new ServiceError(isolation); }
+    await fs.mkdir(parent, { recursive: true });
+    if (!(await fs.lstat(parent)).isDirectory()) { throw new ServiceError(isolation); }
+    return parent;
+  }
+  const tmp = await fs.realpath(os.tmpdir());
+  if (/^\/mnt\/[a-z](?:\/|$)/i.test(tmp)) { throw new ServiceError('行程服务需要 Linux 本地临时目录。'); }
+  return tmp;
+}
+
+function launchWindows(runtime: string, directory: string): ChildProcess {
+  const bin = path.join(runtime, 'windows');
+  return spawn(path.join(bin, 'python.exe'),
+    ['-I', '-B', '-S', '-u', '-X', 'utf8', path.join(bin, 'win_sandbox.py')], {
+      cwd: directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        SystemRoot: process.env.SystemRoot, windir: process.env.windir,
+        TEMP: directory, TMP: directory, TMPDIR: directory, HOME: directory,
+        USERPROFILE: directory, HOMEDRIVE: directory.slice(0, 2), HOMEPATH: directory.slice(2),
+        LOCALAPPDATA: directory, APPDATA: directory, ProgramData: directory, ALLUSERSPROFILE: directory,
+        PUBLIC: directory, XDG_CONFIG_HOME: directory, XDG_CACHE_HOME: directory
+      }
+    });
+}
+
+// One isolated application worker per active page. The Windows supervisor
+// owns the job handle and never loads the APK or reads the request pipes.
 export class PythonService {
   private child?: ChildProcess;
   private readonly controller = new AbortController();
@@ -31,29 +65,29 @@ export class PythonService {
   private closed = Promise.resolve();
   private failure?: Error;
 
-  constructor(runtime: string, bundle: PythonBundle, private readonly download: Download) {
-    this.started = this.start(runtime, bundle);
+  constructor(runtime: string, workspace: string, bundle: PythonBundle, private readonly download: Download) {
+    this.started = this.start(runtime, workspace, bundle);
   }
 
-  private async start(runtime: string, bundle: PythonBundle): Promise<void> {
-    if (process.platform !== 'linux' || process.arch !== 'x64') { throw new ServiceError(isolation); }
-    checkServiceMemory(await fs.readFile('/proc/meminfo', 'utf8').catch(() => ''));
-    const tmp = await fs.realpath(os.tmpdir());
-    if (/^\/mnt\/[a-z](?:\/|$)/i.test(tmp)) { throw new ServiceError('行程服务需要 Linux 本地临时目录。'); }
+  private async start(runtime: string, workspace: string, bundle: PythonBundle): Promise<void> {
+    if ((!windows && process.platform !== 'linux') || process.arch !== 'x64') { throw new ServiceError(isolation); }
+    checkServiceMemory(windows ? os.freemem() : await fs.readFile('/proc/meminfo', 'utf8').catch(() => ''));
+    const tmp = await scratchParent(workspace);
     const directory = await fs.mkdtemp(path.join(tmp, 'apk-preview-service-'));
     try {
-      const guard = await fs.open(path.join(runtime, 'guard.so'), 'r');
+      const guard = windows ? undefined : await fs.open(path.join(runtime, 'guard.so'), 'r');
       try {
         if (this.failure) { throw this.failure; }
         // Use an inherited descriptor so spaces and colons in the extension
         // path cannot change the set of libraries loaded by ld.so.
-        const child = spawn(path.join(runtime, 'bin', 'python3.13'),
+        const child = !guard ? launchWindows(runtime, directory) : spawn(path.join(runtime, 'bin', 'python3.13'),
           ['-I', '-B', '-S', '-u', path.join(runtime, 'worker.py')], {
             cwd: directory, stdio: ['pipe', 'pipe', 'ignore', guard.fd],
             env: { LD_PRELOAD: '/proc/self/fd/3', LC_ALL: 'C.UTF-8', TMPDIR: directory,
               MALLOC_ARENA_MAX: '1', MALLOC_MMAP_THRESHOLD_: '131072', MALLOC_TRIM_THRESHOLD_: '131072' }
           });
         this.child = child;
+        child.stderr?.resume();
         this.closed = new Promise<void>(resolve => child.once('close', () => {
           this.stop(stopped);
           resolve();
@@ -64,7 +98,7 @@ export class PythonService {
         void this.consume(child.stdout!).catch(() => this.stop('行程服务返回了无效数据。'));
         await this.send(0, { app: bundle.app.toString('base64'), requirements: bundle.requirements.toString('base64') },
           bundle.timetable ? 30_000 : 15_000);
-      } finally { await guard.close(); }
+      } finally { await guard?.close(); }
     } catch (error) {
       if (!this.child) { await fs.rm(directory, { recursive: true, force: true }); }
       this.stop(stopped);
