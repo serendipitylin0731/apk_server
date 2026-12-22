@@ -190,6 +190,11 @@ test('Canvas bridge only reads referenced assets, flushes saves on close, and ev
   assert.ok(document.canvas);
   const bridge = () => new CanvasBridge(document.canvas!, root, entry.id, entry.sha256);
   const port = bridge();
+  const sample = await port.request({ action: 'memory' });
+  assert.equal(sample.status, 200);
+  const budget = JSON.parse(sample.body);
+  assert.ok(Number.isSafeInteger(budget) && budget >= 0);
+  assert.equal((await port.request({ action: 'memory', value: 1024 })).status, 400);
   const read = (value: unknown[]) => port.request({ action: 'read', value });
   assert.equal((await read(['classes.dex'])).status, 403);
   assert.equal((await read(['../index.json'])).status, 403);
@@ -205,6 +210,7 @@ test('Canvas bridge only reads referenced assets, flushes saves on close, and ev
   assert.equal((await a).status, 200);
   assert.equal((await b).status, 200);
   assert.equal((await read(['assets/sample.tsv'])).status, 429);
+  assert.equal((await port.request({ action: 'memory' })).status, 429);
   await cache.get(input, () => {}, undefined, true);
   const reopened = bridge();
   assert.deepEqual(JSON.parse((await reopened.request({ action: 'restore' })).body), { prefs, images });
@@ -350,6 +356,71 @@ test('a live change in memory allowance applies on the next callback without res
   assert.throws(() => runtime.allocate(51), /内存预算/);
   runtime.reset(); data.memory = 1200;
   assert.doesNotThrow(() => runtime.allocate(200));
+});
+
+test('primitive arrays use their storage width, including resized copies', () => {
+  const types = ['[B', '[C', '[I', '[J', '[Ljava/lang/String;'];
+  type Ops = { arr(t: number, n: number): object };
+  let ops!: Ops;
+  launch({ types, parents: types.map(() => -1), methods: [], initial: [], memory: 6 * 23 },
+    (link: Ops) => { ops = link; return {}; },
+    [(env: { start(): void }) => { env.start = () => {}; }], 0, () => []);
+  const values = types.map((_, i) => ops.arr(i, 1));
+  assert.throws(() => ops.arr(0, 1), /内存预算/);
+  const call = adapters();
+  assert.deepEqual(call('Arrays', null, 'copyOf', Uint8Array.of(12), 3), Uint8Array.of(12, 0, 0));
+  assert.deepEqual(call('Arrays', null, 'copyOf', BigInt64Array.of(6n, 8n), 1), BigInt64Array.of(6n));
+  assert.ok(values[2] instanceof Int32Array);
+});
+
+test('temporary pixel buffers share a peak, live samples cover only future allocations', () => {
+  type Runtime = { start(): void; reset(): void; allocate(n: number, temporary?: boolean): void };
+  let runtime!: Runtime;
+  const data = { types: [], methods: [], initial: [], memory: 600 };
+  launch(data, () => ({}), [(env: Runtime) => { runtime = env; env.start = () => {}; }], 0, () => []);
+  runtime.allocate(40);
+  runtime.allocate(20, true); runtime.allocate(30, true);
+  runtime.allocate(30);
+  assert.throws(() => runtime.allocate(1), /内存预算/);
+  runtime.reset();
+  for (let i = 0; i < 6; i++) runtime.allocate(100, true);
+  assert.throws(() => runtime.allocate(1, true), { name: 'MemoryBudgetError' });
+  runtime.reset();
+  runtime.allocate(60);
+  data.memory = 180;
+  runtime.allocate(20);
+  data.memory = 6000;
+  runtime.allocate(10);
+  assert.throws(() => runtime.allocate(1), /内存预算/);
+});
+
+test('image batches require fresh memory and stay within the original callback budget', async () => {
+  type Runtime = { start(): void; reset(): void; request(action: string): Promise<number>;
+    allocate(n: number): void; allocateImage(n: number): Promise<void> };
+  let runtime!: Runtime, checks = 0, fresh = 600;
+  const data = { types: [], methods: [], initial: [], memory: 600 };
+  launch(data, () => ({}), [(env: Runtime) => {
+    runtime = env; env.start = () => {};
+    env.request = async action => { assert.equal(action, 'memory'); checks++; return fresh; };
+  }], 0, () => []);
+  await runtime.allocateImage(10);
+  assert.equal(checks, 0);
+  runtime.allocate(90);
+  for (let i = 0; i < 5; i++) await runtime.allocateImage(100);
+  assert.equal(checks, 5);
+  await assert.rejects(runtime.allocateImage(1), /内存预算/);
+  runtime.reset(); runtime.allocate(100); fresh = 60;
+  await assert.rejects(runtime.allocateImage(11), /内存预算/);
+  for (const invalid of [0, NaN, -1]) {
+    runtime.reset(); data.memory = 600; runtime.allocate(100); fresh = invalid;
+    await assert.rejects(runtime.allocateImage(1), /内存预算/);
+  }
+  runtime.reset(); data.memory = 600; runtime.allocate(100);
+  runtime.request = async () => { data.memory = 60; return 6000; };
+  await assert.rejects(runtime.allocateImage(11), /内存预算/);
+  runtime.reset(); data.memory = 600; runtime.allocate(100);
+  runtime.request = async () => { throw Error('closed'); };
+  await assert.rejects(runtime.allocateImage(1), /内存预算/);
 });
 
 test('a missing UI API only interrupts its callback when a view exists, limits still stop execution', async () => {

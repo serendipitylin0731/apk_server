@@ -40,7 +40,7 @@ module.exports = function navigation(env) {
         if (data.type === 'finish') { close(data.code, data.intent); return; }
         if (data.type === 'diagnostic') { env.warn(String(data.message).slice(0, 180)); return; }
         const { id, action, value } = data;
-        if (!Number.isSafeInteger(id) || !['read', 'entry', 'restore', 'save', 'images'].includes(action)) return;
+        if (!Number.isSafeInteger(id) || !['read', 'entry', 'restore', 'save', 'images', 'memory'].includes(action)) return;
         try {
           const response = await env.request(action, value);
           if (active === entry) port1.postMessage({ id, status: 200, body: JSON.stringify(response) });

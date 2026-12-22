@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { ApkArchive } from './apk-archive';
 import type { CanvasApp } from './canvas-page';
 import { atomicJson } from './io';
+import { memoryBudget } from './memory';
 
 const mib = 1024 * 1024;
 type Reply = { status: number; body: string; notice?: string };
@@ -113,6 +114,10 @@ export class CanvasBridge {
   }
 
   private async handle({ action, value }: Record<string, unknown>): Promise<Reply> {
+    if (action === 'memory') {
+      if (this.closed || value !== undefined) return reject();
+      return ok((await memoryBudget()).bytes);
+    }
     if (action === 'entry') {
       if (!this.activity || typeof value !== 'string' || value.length > 230 || this.closed) return reject(403);
       const now = Date.now();

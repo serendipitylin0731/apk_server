@@ -24,17 +24,58 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
   class MissingApi extends PreviewError {}
   const fail = (why = '无效的控制流') => { throw new PreviewError(why); };
   const error = (name, message) => Object.assign(new Error(message || name), { javaType: name });
-  let operations = 0, bytes = 0, since = 0;
-  function reset() { operations = 0; bytes = 0; since = performance.now(); }
+  const slices = 6;
+  const memoryLimit = () => {
+    throw Object.assign(new PreviewError('本次操作超过当前可用内存预算，请释放内存后重新加载预览。'),
+      { name: 'MemoryBudgetError' });
+  };
+  let operations, bytes, since, ceiling, scratch, transfers, budget, batches;
+  function reset() {
+    operations = bytes = scratch = transfers = 0;
+    ceiling = Infinity; budget = undefined; batches = 1;
+    since = performance.now();
+  }
   function tick() {
     if (++operations > 3000000 || (!(operations & 4095) && performance.now() - since > 2400)) {
       fail('当前操作超过轻量预览计算上限');
     }
   }
-  function allocate(n) {
-    if (!Number.isSafeInteger(n) || n < 0 || !Number.isSafeInteger(data.memory) || (bytes += n) > data.memory / 6) {
-      fail('本次操作超过当前可用内存预算');
+  function checkBudget() {
+    if (!Number.isSafeInteger(data.memory) || data.memory <= 0) memoryLimit();
+    budget ??= data.memory;
+    // Periodic samples describe remaining RAM. Only shrink the current
+    // slice and never charge past work against the new headroom again.
+    ceiling = Math.min(ceiling, bytes + Math.floor(data.memory / slices));
+  }
+  function allocate(n, temporary = false) {
+    checkBudget();
+    // Only for temporary buffers used synchronously, one at a time. Keep
+    // space for the largest such buffer alongside all retained allocations.
+    if (!Number.isSafeInteger(n) || n < 0) memoryLimit();
+    if (temporary) {
+      scratch = Math.max(scratch, n);
+      // A loop cannot assume the browser reclaims every old buffer at once.
+      if ((transfers += n) > budget) memoryLimit();
+    } else bytes += n;
+    if (bytes + scratch > ceiling) memoryLimit();
+  }
+  async function allocateImage(n) {
+    checkBudget();
+    // A decoded image may be followed by a pixel read, an ARGB transform
+    // and a new bitmap. Check before the synchronous work starts. Only
+    // an explicit host measurement can grant another slice of this event's
+    // initial allowance. Never reset instruction counters between batches.
+    const free = ceiling - bytes - scratch;
+    if (bytes && batches < slices && ceiling < budget && (n > free || (bytes >= free && 4 * n > free))) {
+      const prior = data.memory;
+      const fresh = await env.request('memory').catch(() => 0);
+      if (!Number.isSafeInteger(fresh) || fresh <= 0) memoryLimit();
+      batches++;
+      // A periodic update can race the reply. Respect the smaller reading.
+      data.memory = prior === data.memory ? fresh : Math.min(fresh, data.memory);
+      ceiling = Math.min(budget, bytes + Math.floor(Math.min(budget, data.memory) / slices));
     }
+    allocate(n);
   }
   const bounded = (x, limit = 262144) => {
     if (!Number.isSafeInteger(x) || x < 0 || x > limit) { fail('数组或字符串长度超限'); }
@@ -73,15 +114,12 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     return obj.length;
   };
   function arr(type, n, items) {
-    bounded(n, 1048576); allocate(8 * n);
+    bounded(n, 1048576);
     const kind = types[type][1];
-    let result;
-    if ('[L'.includes(kind)) result = new Array(n).fill(0);
-    else if ('JD'.includes(kind)) result = new BigInt64Array(n);
-    else if ('BZ'.includes(kind)) result = new Uint8Array(n);
-    else if (kind === 'C') result = new Uint16Array(n);
-    else if (kind === 'S') result = new Int16Array(n);
-    else result = new Int32Array(n);
+    const storage = '[L'.includes(kind) ? null : 'JD'.includes(kind) ? BigInt64Array :
+      'BZ'.includes(kind) ? Uint8Array : kind === 'C' ? Uint16Array : kind === 'S' ? Int16Array : Int32Array;
+    allocate((storage?.BYTES_PER_ELEMENT ?? 8) * n);
+    const result = storage ? new storage(n) : new Array(n).fill(0);
     if (items) fill(result, items);
     return result;
   }
@@ -296,7 +334,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
       }
     },
     base, floatBits: Fb, doubleBits: Db, double: D,
-    data, activityType, dimensions, classes, float: F, make, get, set, load, call, error, fail, bounded, allocate, tick, reset,
+    data, activityType, dimensions, classes, float: F, make, get, set, load, call, error, fail, bounded, allocate, allocateImage, tick, reset,
     alias(names, type) {
       for (const name of names.split(' ')) libraries.set(name, (...a) => libraries.get(type)(...a));
     },

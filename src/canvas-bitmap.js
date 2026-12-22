@@ -7,16 +7,17 @@ module.exports = function bitmap(env) {
   }
   const dimensions = env.dimensions;
   const wrap = image => ({ image, width: image.width, height: image.height });
-  function canvas(w, h) {
+  function canvas(w, h, replacing = false) {
     if (!valid(w, h)) throw env.error('IllegalArgumentException');
-    allocate(w * h * 4);
+    allocate(w * h * 4, replacing);
     const node = document.createElement('canvas');
     node.width = w; node.height = h;
     return node;
   }
   function context(b) {
     if (b.image instanceof ImageBitmap) {
-      const node = canvas(b.width, b.height);
+      // The old backing store is closed immediately after the copy.
+      const node = canvas(b.width, b.height, true);
       node.getContext('2d', { willReadFrequently: true }).drawImage(b.image, 0, 0);
       b.image.close();
       b.image = node;
@@ -32,7 +33,7 @@ module.exports = function bitmap(env) {
     }
     const scale = Math.max(1, opts?.inSampleSize || 1);
     const size = { resizeWidth: Math.ceil(w / scale), resizeHeight: Math.ceil(h / scale) };
-    allocate(size.resizeWidth * size.resizeHeight * 4);
+    await env.allocateImage(size.resizeWidth * size.resizeHeight * 4);
     try {
       const image = await createImageBitmap(new Blob([bytes]), size);
       return wrap(image);
@@ -67,11 +68,19 @@ module.exports = function bitmap(env) {
       throw env.error('ArrayIndexOutOfBoundsException', 'Bitmap 像素区域超出数组范围');
     }
   }
+  // Pixel transforms often read and write the same size. Refill that
+  // transfer buffer, never the source bitmap. Do not pin it across frames.
+  let readback, clearing = false;
+  function discard() { readback = undefined; clearing = false; }
   function fromColors(colors, offset, stride, width, height) {
     checkRows(colors, offset, stride, width, height);
     const node = canvas(width, height), ctx = node.getContext('2d');
-    allocate(width * height * 4);
-    const image = ctx.createImageData(width, height);
+    let image = readback;
+    readback = undefined;
+    if (image?.width !== width || image.height !== height) {
+      allocate(width * height * 4, true);
+      image = ctx.createImageData(width, height);
+    }
     for (let row = 0, pos = 0; row < height; row++, offset += stride) {
       for (let col = 0; col < width; col++, pos += 4) {
         const value = colors[offset + col];
@@ -89,7 +98,15 @@ module.exports = function bitmap(env) {
     if (w === 0 || h === 0) return;
     checkRegion(b, x, y, w, h);
     checkRows(dest, start, stride, w, h);
-    const rgba = context(b).getImageData(x, y, w, h).data;
+    readback = undefined;
+    const ctx = context(b);
+    allocate(w * h * 4, true);
+    const image = ctx.getImageData(x, y, w, h);
+    const rgba = image.data;
+    if (w * h > 1) {
+      readback = image;
+      if (!clearing) { clearing = true; queueMicrotask(discard); }
+    }
     for (let row = 0, pos = 0; row < h; row++, start += stride) {
       for (let col = 0; col < w; col++, pos += 4) {
         dest[start + col] = rgba[pos + 3] << 24 | rgba[pos] << 16 | rgba[pos + 1] << 8 | rgba[pos + 2];

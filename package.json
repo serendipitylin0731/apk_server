@@ -3,7 +3,7 @@
   "displayName": "APK Preview",
   "icon": "media/icon.png",
   "description": "在 VS Code 本地交互预览 APK 中的 Android 控件、Canvas、网页和 XML 布局，切换手机或平板视图，查看兼容性和运行限制。",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "publisher": "apk-preview-local",
   "license": "MIT",
   "repository": {

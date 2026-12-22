@@ -302,11 +302,11 @@ module.exports = function java(env) {
 
   function copy(array, count = array.length) {
     bounded(count, 1048576);
-    allocate(count * 8);
-    if (Array.isArray(array)) return array.slice(0, count);
-    if (!ArrayBuffer.isView(array)) fail();
+    if (Array.isArray(array)) { allocate(count * 8); return array.slice(0, count); }
+    if (!ArrayBuffer.isView(array) || !array.BYTES_PER_ELEMENT) fail();
+    allocate(count * array.BYTES_PER_ELEMENT);
     if (count === array.length) return array.slice();
-    const result = new Int32Array(count);
+    const result = new array.constructor(count);
     result.set(array.subarray(0, count));
     return result;
   }

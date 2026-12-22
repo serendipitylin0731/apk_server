@@ -174,7 +174,7 @@
           }
           const { id, action, value } = event.data;
           if (!Number.isSafeInteger(id) || id <= 0 || session.pending.has(id) || session.pending.size >= 8 ||
-              !['read', 'restore', 'save', 'images', 'entry'].includes(action)) return;
+              !['read', 'restore', 'save', 'images', 'entry', 'memory'].includes(action)) return;
           session.pending.add(id);
           send('serviceRequest', { serviceId: session.id, id, action, value });
           return;
