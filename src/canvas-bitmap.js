@@ -5,33 +5,7 @@ module.exports = function bitmap(env) {
     return Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 &&
       w <= 8192 && h <= 8192 && w * h <= 6 * 1024 * 1024;
   }
-  // Reject oversized images before asking the browser to decode pixels.
-  function dimensions(bytes) {
-    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
-    if (bytes.length < 26) return [];
-    const prefix = v.getUint32(0);
-    if (prefix === 0x89504e47 && v.getUint32(12) === 0x49484452) return [v.getUint32(16), v.getUint32(20)];
-    if (prefix === 0x47494638) return [v.getUint16(6, true), v.getUint16(8, true)];
-    if (v.getUint16(0) === 0x424d) return [v.getUint32(18, true), Math.abs(v.getInt32(22, true))];
-    if (prefix === 0x52494646 && v.getUint32(8) === 0x57454250 && bytes.length >= 30) {
-      switch (v.getUint32(12)) {
-        case 0x56503820: return [v.getUint16(26, true) & 16383, v.getUint16(28, true) & 16383];
-        case 0x5650384c: {
-          const n = v.getUint32(21, true);
-          return [1 + (n & 16383), 1 + (n >>> 14 & 16383)];
-        }
-        case 0x56503858: return [1 + (v.getUint32(24, true) & 0xffffff), 1 + (v.getUint32(26, true) >>> 8)];
-      }
-    }
-    if (v.getUint16(0) === 0xffd8) {
-      for (let i = 2; i + 9 <= bytes.length && bytes[i] === 255;) {
-        const marker = bytes[i + 1];
-        if (marker >= 192 && marker <= 195) return [v.getUint16(i + 7), v.getUint16(i + 5)];
-        i += 2 + v.getUint16(i + 2);
-      }
-    }
-    return [];
-  }
+  const dimensions = env.dimensions;
   const wrap = image => ({ image, width: image.width, height: image.height });
   function canvas(w, h) {
     if (!valid(w, h)) throw env.error('IllegalArgumentException');

@@ -1,6 +1,6 @@
 // This function and the API adapters are serialized into the sandboxed
 // document. Neither the browser code nor an APK method runs in the host.
-module.exports = function launchCanvas(data, link, install, activityType) {
+module.exports = function launchCanvas(data, link, install, activityType, dimensions) {
   'use strict';
   const { types, parents, methods, fields, strings: str, traps } = data;
   const simple = t => t[0] === '[' ? 'Array' : t.slice(t.lastIndexOf('/') + 1, -1);
@@ -21,6 +21,7 @@ module.exports = function launchCanvas(data, link, install, activityType) {
   const fromBits = (type, val) => type === 'F' ? F(val) : type === 'D' ? D(val) : val;
   const toBits = (type, val) => type === 'F' ? Fb(val) : type === 'D' ? Db(val) : type === 'Z' ? +!!val : val ?? 0;
   class PreviewError extends Error {}
+  class MissingApi extends PreviewError {}
   const fail = (why = '无效的控制流') => { throw new PreviewError(why); };
   const error = (name, message) => Object.assign(new Error(message || name), { javaType: name });
   let operations = 0, bytes = 0, since = 0;
@@ -218,7 +219,7 @@ module.exports = function launchCanvas(data, link, install, activityType) {
     const self = isStatic ? null : values.shift();
     if (self === 0) throw error('NullPointerException', method.name);
     const owner = native[id], api = libraries.get(types[roots[method.owner]]) ?? libraries.get(owner);
-    if (!api) fail('未适配的接口 ' + owner + '.' + method.name);
+    if (!api) throw new MissingApi('未适配的接口 ' + owner + '.' + method.name);
     for (let i = 0; i < values.length; i++) values[i] = fromBits(method.args[i], values[i]);
     const result = api(self, method.name, values, method, owner);
     if (result instanceof Promise) {
@@ -256,12 +257,23 @@ module.exports = function launchCanvas(data, link, install, activityType) {
       }
     },
     base, floatBits: Fb, doubleBits: Db, double: D,
-    data, activityType, classes, float: F, make, get, set, load, call, error, fail, bounded, allocate, tick, reset,
+    data, activityType, dimensions, classes, float: F, make, get, set, load, call, error, fail, bounded, allocate, tick, reset,
     alias(names, type) {
       for (const name of names.split(' ')) libraries.set(name, (...a) => libraries.get(type)(...a));
     },
     api(names, fn) { for (const name of names.split(' ')) libraries.set(name, fn); },
-    unsupported(type, name) { fail('暂不支持接口 ' + type + '.' + name); }
+    unsupported(type, name) { throw new MissingApi('暂不支持接口 ' + type + '.' + name); },
+    // Only an adapter gap may be isolated at a UI callback boundary.
+    // Resource limits, invalid code and application exceptions remain fatal.
+    async withView(fn, context) {
+      try { return await fn(); }
+      catch (e) {
+        if (!(e instanceof MissingApi) || !env.view) throw e;
+        const message = context + '未完成 · ' + e.message.slice(0, 160);
+        env.warn(message);
+        return undefined;
+      }
+    }
   };
   reset();
   install.forEach(fn => fn(env));

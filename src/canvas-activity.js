@@ -110,14 +110,14 @@ module.exports = function activity(env) {
     showProgress();
     env.host = host; env.view = null;
     await call(host, '<init>');
-    await call(host, 'onCreate', 0);
+    await env.withView(() => call(host, 'onCreate', 0), '页面初始化');
     await env.fragments.flush(host);
-    await env.lifecycle(host, 'onStart');
-    if (!env.hidden()) await env.lifecycle(host, 'onResume');
+    await env.withView(() => env.lifecycle(host, 'onStart'), '页面启动');
+    if (!env.hidden()) await env.withView(() => env.lifecycle(host, 'onResume'), '页面恢复');
     if (old) await env.lifecycle(old.host, 'onStop');
     if (!env.view) throw error('IllegalStateException', '应用没有创建可显示的视图');
-    await maybe(env.view, 'onAttachedToWindow');
-    await maybe(host, 'onWindowFocusChanged', 1);
+    await env.withView(() => maybe(env.view, 'onAttachedToWindow'), '加载视图');
+    await env.withView(() => maybe(host, 'onWindowFocusChanged', 1), '窗口聚焦');
     env.invalidate();
   }
   function copyIntent(intent) {

@@ -2,6 +2,7 @@ import type { ApkArchive } from './apk-archive';
 import type { AppInfo } from './app-inspection';
 import type { ApkResourceTable } from './apk-resources';
 import { interfaceResources } from './canvas-resources';
+import { dimensions } from './apk-images';
 import { dexLimits, ensure, readDex } from './canvas-dex';
 import { compileCanvas } from './canvas-compiler';
 import launch = require('./canvas-runtime');
@@ -152,6 +153,6 @@ footer{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}footer but
 <div id="status" role="status">正在加载界面和资源…</div>
 <div id="controls"></div><div id="live" aria-live="polite"></div><dialog id="prompt"></dialog>
 <input id="files" type="file" multiple hidden accept="image/*,.zip">
-<script nonce="${nonce}">${entry}${type});</script></body></html>`;
+<script nonce="${nonce}">${entry}${type},${dimensions.toString()});</script></body></html>`;
   } };
 }

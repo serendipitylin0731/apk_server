@@ -9,6 +9,11 @@ const stylesheet = `
 .field,button,select,textarea{font:inherit;color:inherit;max-width:100%}
 button{padding:.5em 1em}.choice{display:inline-flex;align-items:center;gap:.4em}
 .placeholder{display:inline-grid;place-items:center;min-width:32px;min-height:28px;border:1px dashed #aab0b5;color:#62676c;font-size:12px}
+img{max-width:100%;object-fit:contain}
+.gallery{background:#f5f6f8;padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(144px,100%),1fr));gap:12px}
+.gallery h1{font-size:16px;grid-column:1/-1;margin:0}.gallery figure{margin:0;min-width:0}
+.gallery img{background:#fff;border:1px solid #e2e5e9;border-radius:8px;width:100%;height:144px}
+.gallery figcaption{font:12px/1.4 monospace;overflow-wrap:anywhere;padding-top:4px;color:#595f6a}
 `;
 
 function escape(value: string): string {
@@ -38,13 +43,28 @@ function displayText(value: string): string {
   return escape(value.length > 2048 ? value.slice(0, 2048) + '…' : value);
 }
 
-export function buildApkLayout(bytes: Buffer, table: Pick<ApkResourceTable, 'resolve'>, nonce: string): string {
+function staticPage(nonce: string, markup: string, css = '') {
   if (!/^[a-zA-Z0-9+/_=-]{1,128}$/.test(nonce)) throw new Error('预览样式验证失败');
+  return '<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'nonce-' + nonce + '\'; base-uri \'none\'; form-action \'none\'">'
+    + '<style nonce="' + nonce + '">' + stylesheet + css + '</style></head><body>' + markup + '</body></html>';
+}
+
+export function buildImagePage(images: ReadonlyMap<string, string>, nonce: string) {
+  const cards = Array.from(images, ([name, src]) => '<figure><img loading="lazy" src="' + escape(src) +
+    '" alt=""><figcaption>' + escape(name) + '</figcaption></figure>');
+  return staticPage(nonce, '<main class="gallery"><h1>包内图片 · 静态预览</h1>' + cards.join('') + '</main>');
+}
+
+export function buildApkLayout(bytes: Buffer, table: Pick<ApkResourceTable, 'resolve'>, nonce: string,
+  layouts?: ReadonlyMap<string, Buffer>, image?: (name: string) => string | undefined): string {
   const root = parseApkXml(bytes), markup: string[] = [], rules: string[] = [];
+  const parsed = new Map<Buffer, ApkXmlNode>([[bytes, root]]), active = new Set([bytes]);
+  let imageBytes = 0;
   let nodes = 0, length = 0;
   function append(target: string[], value: string): void {
     length += value.length;
-    if (length > 256 * 1024) throw new Error('布局内容超出轻量预览上限');
+    if (length > 256 * 1024 + imageBytes) throw new Error('布局内容超出轻量预览上限');
     target.push(value);
   }
   function render(node: ApkXmlNode, depth: number): void {
@@ -54,6 +74,22 @@ export function buildApkLayout(bytes: Buffer, table: Pick<ApkResourceTable, 'res
     const name = ((node.name === 'view' && node.attributes.class) || node.name).split('.').at(-1) || 'View';
     const visibility = attr('visibility');
     if (visibility === 'gone' || visibility === '8' || ['data', 'requestFocus', 'tag'].includes(name)) return;
+    if (name === 'include' && layouts) {
+      const key = attr('layout').replace(/^@layout\/([\w.-]+)$/, 'res/layout/$1.xml');
+      const child = layouts.get(key);
+      if (child && !active.has(child)) {
+        if (!parsed.has(child)) parsed.set(child, parseApkXml(child));
+        const target = parsed.get(child)!;
+        active.add(child);
+        if (target.name === 'merge') {
+          for (const item of target.children) render(item, depth + 1);
+        } else render({ ...target, attributes: { ...target.attributes, ...node.attributes } }, depth + 1);
+        active.delete(child);
+        return;
+      }
+      append(markup, '<span class="placeholder">无法展开布局 ' + displayText(key) + '</span>');
+      return;
+    }
     const css: string[] = [];
     const style = (property: string, value?: string) => { if (value) css.push(property + ':' + value); };
     style('width', extent(attr('layout_width'))); style('height', extent(attr('layout_height')));
@@ -87,7 +123,12 @@ export function buildApkLayout(bytes: Buffer, table: Pick<ApkResourceTable, 'res
       tag = 'label'; kind = 'choice';
       content = '<input type="' + (name.endsWith('RadioButton') ? 'radio' : 'checkbox') + '"' + checked + disabled + '>' + text;
     } else if (/Image(?:Button|View)$/.test(name)) {
-      kind = 'placeholder'; content = description || '图片';
+      const src = image?.(attr('src') || attr('app:srcCompat') || attr('srcCompat'));
+      if (src && imageBytes + src.length <= 3 * 1024 * 1024) {
+        imageBytes += src.length;
+        tag = 'img'; extra = ' alt="' + description + '" src="' + escape(src) + '"';
+        if (['centerCrop', '6'].includes(attr('scaleType'))) style('object-fit', 'cover');
+      } else { kind = 'placeholder'; content = description || '图片'; }
     } else if (/Button$/.test(name)) {
       tag = 'button'; extra = ' type="button"' + disabled; content = text;
     } else if (/TextView$/.test(name)) {
@@ -109,14 +150,12 @@ export function buildApkLayout(bytes: Buffer, table: Pick<ApkResourceTable, 'res
     }
     if (css.length) append(rules, '.n' + index + '{' + css.join(';') + '}');
     append(markup, '<' + tag + ' class="' + kind + ' n' + index + '"' + label + extra + '>');
-    if (tag !== 'input') {
+    if (tag !== 'input' && tag !== 'img') {
       append(markup, content);
       if (children) for (const child of node.children) render(child, depth + 1);
       append(markup, '</' + tag + '>');
     }
   }
   render(root, 1);
-  return '<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-    + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'nonce-' + nonce + '\'; base-uri \'none\'; form-action \'none\'">'
-    + '<style nonce="' + nonce + '">' + stylesheet + rules.join('\n') + '</style></head><body>' + markup.join('') + '</body></html>';
+  return staticPage(nonce, markup.join(''), rules.join('\n'));
 }

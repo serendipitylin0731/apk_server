@@ -21,6 +21,7 @@ export function webviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri, n
 <section class="preview"><div class="toolbar"><div class="segmented" role="group" aria-label="设备模式"><button id="phone" aria-pressed="true">▯ 手机竖屏</button><button id="tablet" aria-pressed="false">▭ 平板横屏</button></div><span id="status" role="status">等待加载</span><button id="expand-preview" aria-expanded="false" aria-controls="viewport" hidden>放大预览</button></div>
 <div id="error" class="error" role="alert" hidden></div><div id="local-tools" hidden>
 <label>页面 <select id="local-page"></select></label>
+<button id="static-preview" hidden></button>
 <input id="local-filter" type="search" aria-label="搜索页面" placeholder="搜索页面、类名或资源" autocomplete="off" maxlength="96" hidden></div>
 <div id="viewport"><div id="empty"><div class="empty-device" aria-hidden="true"><span>▶</span></div><h2>预览 APK</h2><p>请只加载可信的 APK。加载后会自动运行兼容的应用代码，网页和具备联网权限的界面可以发起网络请求。</p></div>
 <div id="device" class="phone" hidden><div id="local-content"></div><div class="device-label" id="app-info"></div></div></div>

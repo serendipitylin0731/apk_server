@@ -136,6 +136,11 @@ module.exports = function java(env) {
       if (name === '<init>') { o.javaType = type; o.message = string(a[0] ?? type); }
       else if (name !== 'addSuppressed') unsupported(type, name);
     });
+  function bitCount(n) {
+    n -= (n >>> 1) & 0x55555555;
+    n = (n & 0x33333333) + ((n >>> 2) & 0x33333333);
+    return Math.imul((n + (n >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+  }
   api('String StringBuilder StringBuffer CharSequence Editable Spanned Spannable Integer Double Float Boolean Long Byte Short Number Character', (o, name, a, m, type) => {
     const [x, y] = a;
     const plain = typeof o === 'string' ? o : o?.text;
@@ -216,6 +221,17 @@ module.exports = function java(env) {
       case 'subSequence':
       case 'substring': return plain.substring(x, y);
       case 'parseBoolean': return String(x).toLowerCase() === 'true';
+      case 'bitCount':
+      case 'numberOfTrailingZeros':
+      case 'numberOfLeadingZeros': {
+        // Convert each word independently to retain all 64 bits.
+        const wide = type === 'Long', lo = wide ? Number(BigInt.asIntN(32, x)) : x;
+        const hi = wide ? Number(BigInt.asIntN(32, x >> 32n)) : 0;
+        if (name === 'bitCount') return bitCount(lo) + bitCount(hi);
+        if (name === 'numberOfLeadingZeros') return hi ? Math.clz32(hi) : (wide ? 32 : 0) + Math.clz32(lo);
+        if (lo) return 31 - Math.clz32(lo & -lo);
+        return hi ? 63 - Math.clz32(hi & -hi) : wide ? 64 : 32;
+      }
       case 'parseLong':
         if (!/^[+-]?\d{1,19}$/.test(x)) throw error('NumberFormatException');
         return BigInt(x);
@@ -338,15 +354,33 @@ module.exports = function java(env) {
       default: unsupported('Collections', name);
     }
   });
-  api('ArrayDeque ArrayList LinkedList Collection List Set HashSet LinkedHashSet HashMap LinkedHashMap Map Map$Entry Iterator Iterable', (o, name, a, m, type) => {
+  function equal(a, b) {
+    tick();
+    if (a === b) return true;
+    if (a?.integer != null) return Object.is(a.integer, b?.integer);
+    if (env.has?.(a, 'equals', 1)) return !!call(a, 'equals', b);
+    if (Array.isArray(a?.items) && !a.deque) return listEqual(a.items, b);
+    return false;
+  }
+  function listEqual(items, other) {
+    return Array.isArray(other?.items) && !other.deque && items.length === other.items.length &&
+      items.every((v, i) => equal(v, other.items[i]));
+  }
+  api('ArrayDeque Deque Queue ArrayList LinkedList Collection List Set HashSet LinkedHashSet HashMap LinkedHashMap Map Map$Entry Iterator Iterable', (o, name, a, m, type) => {
     const [x, y] = a, items = o.items;
     switch (name) {
       case '<init>':
         if (type.endsWith('HashMap')) o.entries = new Map(x?.entries);
         else if (type.endsWith('HashSet')) o.set = new Set(x?.items || x?.set);
-        else o.items = x?.items ? copy(x.items) : [];
+        else { o.items = x?.items ? copy(x.items) : []; o.deque = type === 'ArrayDeque'; }
         return;
       case 'isEmpty': return !(items?.length ?? o.entries?.size ?? o.set.size);
+      case 'equals':
+        if (o === x) return true;
+        if (o.set) return o.set.size === x?.set?.size && [...o.set].every(v => x.set.has(v));
+        if (o.entries) return o.entries.size === x?.entries?.size &&
+          [...o.entries].every(([k, v]) => x.entries.has(k) && equal(v, x.entries.get(k)));
+        return !o.deque && listEqual(items, x);
       case 'size': return items?.length ?? o.entries?.size ?? o.set.size;
       case 'set': { const old = items[x]; bounded(x, items.length - 1); items[x] = y; return old; }
       case 'keySet': return { set: new Set(o.entries.keys()) };
@@ -363,13 +397,21 @@ module.exports = function java(env) {
       case 'entrySet': return { items: [...o.entries].map(([key, value]) => ({ key, value })) };
       case 'getKey': return o.key;
       case 'getValue': return o.value;
+      case 'push':
+      case 'addFirst':
+      case 'offerFirst':
+        if (x === 0 && o.deque) throw error('NullPointerException');
+        bounded(items.length + 1); items.unshift(x); return true;
+      case 'offer':
+      case 'offerLast':
       case 'addLast':
       case 'add':
         if (o.set) {
           bounded(o.set.size);
           const count = o.set.size; o.set.add(x); return o.set.size !== count;
         }
-        bounded(items.length);
+        if (x === 0 && o.deque) throw error('NullPointerException');
+        bounded(items.length + 1);
         if (a.length === 2) items.splice(x, 0, y); else items.push(x);
         return true;
       case 'addAll': {
@@ -379,15 +421,36 @@ module.exports = function java(env) {
         return !!values.length;
       }
       case 'remove':
+        if (!a.length) {
+          if (!items.length) throw error('NoSuchElementException');
+          return items.shift();
+        }
         if (o.entries) { const item = o.entries.get(x); o.entries.delete(x); return item; }
         if (o.set) return o.set.delete(x);
         if (m.args[0] === 'I') return items.splice(x, 1)[0];
-        if (!items.includes(x)) return false;
-        items.splice(items.indexOf(x), 1); return true;
-      case 'removeFirst': return items.shift();
-      case 'removeLast': return items.pop();
-      case 'contains': return o.set ? o.set.has(x) : items.includes(x);
-      case 'indexOf': return items.indexOf(x);
+        {
+          const index = items.findIndex(v => equal(x, v));
+          if (index < 0) return false;
+          items.splice(index, 1); return true;
+        }
+      case 'poll':
+      case 'pollFirst': return items.shift() ?? 0;
+      case 'pollLast': return items.pop() ?? 0;
+      case 'peek':
+      case 'peekFirst': return items[0] ?? 0;
+      case 'peekLast': return items.at(-1) ?? 0;
+      case 'element':
+      case 'getFirst':
+      case 'getLast':
+      case 'pop':
+      case 'removeFirst':
+      case 'removeLast':
+        if (!items.length) throw error('NoSuchElementException');
+        if (name === 'getFirst' || name === 'element') return items[0];
+        if (name === 'getLast') return items.at(-1);
+        return name === 'removeLast' ? items.pop() : items.shift();
+      case 'contains': return o.set ? o.set.has(x) : items.some(v => equal(x, v));
+      case 'indexOf': return items.findIndex(v => equal(x, v));
       case 'subList': {
         if (x < 0 || y > items.length || x > y) throw error('IndexOutOfBoundsException');
         // A Java sublist retains a view of its original range.
@@ -399,9 +462,13 @@ module.exports = function java(env) {
         items.length = 0; return;
       case 'toArray': return copy(items);
       case 'hashCode': return items.reduce((n, v) => (Math.imul(n, 31) + (v?.integer ?? 0)) | 0, 1);
-      case 'iterator': return { items: o.set ? [...o.set] : items, position: 0 };
-      case 'hasNext': return o.position < items.length;
-      case 'next': return items[o.position++];
+      case 'iterator': return { items: o.set ? [...o.set] : items, position: 0, step: 1 };
+      case 'descendingIterator': return { items, position: items.length - 1, step: -1 };
+      case 'hasNext': return o.position >= 0 && o.position < items.length;
+      case 'next': {
+        if (o.position < 0 || o.position >= items.length) throw error('NoSuchElementException');
+        const v = items[o.position]; o.position += o.step ?? 1; return v;
+      }
       default: unsupported(type, name);
     }
   });

@@ -10,6 +10,7 @@ test('RadioGroup updates the chosen ID and reports one clear event when the sele
   const selected: number[] = [], callbacks: Promise<void>[] = [];
   const env = {
     api() {}, extend() {}, invalidate() {},
+    withView: (callback: () => unknown) => callback(),
     call(_listener: object, name: string, _owner: object, id: number) {
       assert.equal(name, 'onCheckedChanged');
       selected.push(id);

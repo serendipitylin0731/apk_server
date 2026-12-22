@@ -11,6 +11,9 @@ import { readDex, type CanvasDex } from '../src/canvas-dex';
 import { compileCanvas } from '../src/canvas-compiler';
 import { openLocalApk } from '../src/local-apk';
 import java = require('../src/canvas-java');
+import android = require('../src/canvas-android');
+import graphics = require('../src/canvas-graphics');
+import launch = require('../src/canvas-runtime');
 import database = require('../src/canvas-database');
 import storage = require('../src/canvas-storage');
 import streams = require('../src/canvas-io');
@@ -282,10 +285,77 @@ function adapters() {
     error: (type: string) => new Error(type), bounded: (n: number) => n, allocate() {}, tick() {},
     unsupported: assert.fail
   };
-  java(env); streams(env);
+  java(env); streams(env); android(env); graphics(env);
   return (cls: string, self: object | null, name: string, ...args: unknown[]) =>
-    map.get(cls)!(self, name, args, { args: [] }, cls);
+    map.get(cls)!(self, name, args, { args: args.map(() => '') }, cls);
 }
+test('sparse arrays maintain key order, nulls and defaults independently of insertion order', () => {
+  const call = adapters();
+  for (const type of ['SparseArray', 'SparseArrayCompat', 'SparseIntArray', 'SparseBooleanArray', 'SparseLongArray', 'LongSparseArray']) {
+    const array = {}, op = (method: string, ...args: unknown[]) => call(type, array, method, ...args);
+    const key = type === 'LongSparseArray' ? 9007199254740999n : 12;
+    op('<init>', 2); op('append', key, 8); op('put', -1, 4); op('put', key, 0);
+    assert.equal(op('size'), 2); assert.equal(op('keyAt', 0), -1);
+    assert.equal(op('get', key, 7), 0); assert.equal(op('get', 3, 7), 7);
+    assert.equal(op('indexOfKey', 3), -2); assert.equal(op('indexOfValue', 4), 0);
+    op('removeAt', 0); assert.equal(op('keyAt', 0), key);
+    assert.throws(() => op('valueAt', 1), /ArrayIndexOutOfBoundsException/);
+    op('clear'); assert.equal(op('size'), 0);
+  }
+});
+
+test('Java deque order, collection comparisons and integer masks retain Android semantics', () => {
+  const call = adapters(), q = {};
+  const deque = (name: string, ...args: unknown[]) => call('ArrayDeque', q, name, ...args);
+  deque('<init>'); deque('push', 'b'); deque('addFirst', 'a'); deque('addLast', 'c');
+  assert.equal(deque('getFirst'), 'a');
+  const iterator = deque('descendingIterator') as object;
+  const back: unknown[] = [];
+  while (call('Iterator', iterator, 'hasNext')) back.push(call('Iterator', iterator, 'next'));
+  assert.deepEqual(back, ['c', 'b', 'a']);
+  assert.equal(deque('pop'), 'a'); assert.equal(deque('removeLast'), 'c'); assert.equal(deque('remove'), 'b');
+  assert.equal(deque('poll'), 0); assert.throws(() => deque('pop'), /NoSuchElementException/);
+  const items = { items: [{ integer: 9 }, 'a'] };
+  assert.equal(call('List', items, 'equals', structuredClone(items)), true);
+  assert.equal(call('List', items, 'equals', { items: ['a', { integer: 9 }] }), false);
+  for (const [value, bits, low, high] of [[0n, 0, 64, 64], [-1n, 64, 0, 0], [-(1n << 63n), 1, 63, 0],
+    [(1n << 60n) | 1n, 2, 0, 3], [1n << 44n, 1, 44, 19]] as const) {
+    assert.equal(call('Long', null, 'bitCount', value), bits);
+    assert.equal(call('Long', null, 'numberOfTrailingZeros', value), low);
+    assert.equal(call('Long', null, 'numberOfLeadingZeros', value), high);
+  }
+  assert.equal(call('Integer', null, 'bitCount', -1), 32);
+  assert.equal(call('Integer', null, 'numberOfTrailingZeros', 0), 32);
+});
+
+test('rectangle hit tests distinguish touching edges from overlap and leave queries immutable', () => {
+  const call = adapters(), box = { left: 2, top: 3, right: 8, bottom: 7 };
+  assert.equal(call('RectF', box, 'intersects', 8, 0, 12, 10), false);
+  assert.equal(call('RectF', box, 'intersects', 7.5, 0, 12, 10), true);
+  assert.equal(call('Rect', box, 'contains', 8, 4), false);
+  assert.equal(call('Rect', null, 'intersects', box, { left: 1, top: 2, right: 5, bottom: 5 }), true);
+  assert.equal(box.right, 8);
+  assert.equal(call('Rect', box, 'intersect', 1, 2, 5, 5), true);
+  assert.deepEqual(box, { left: 2, top: 3, right: 5, bottom: 5 });
+});
+
+test('a missing UI API only interrupts its callback when a view exists, limits still stop execution', async () => {
+  type Runtime = { start(): void; view?: object; warn(s: string): void; unsupported(t: string, n: string): never;
+    bounded(n: number): void; withView(cb: () => unknown, context: string): Promise<unknown> };
+  let runtime!: Runtime;
+  const messages: string[] = [];
+  launch({ types: [], methods: [], initial: [] }, () => ({}), [(env: Runtime) => {
+    runtime = env; env.start = () => {}; env.warn = s => messages.push(s);
+  }], 0, () => []);
+  const missing = () => runtime.unsupported('DecorView', 'test');
+  await assert.rejects(runtime.withView(missing, 'setup'), /DecorView/);
+  runtime.view = {};
+  await runtime.withView(missing, 'event');
+  assert.equal(messages.length, 1); assert.match(messages[0], /DecorView/);
+  assert.equal(await runtime.withView(() => 42, 'next'), 42);
+  await assert.rejects(runtime.withView(() => runtime.bounded(9999999), 'event'), /超限/);
+  await assert.rejects(runtime.withView(() => { throw new Error('app failure'); }, 'event'), /app failure/);
+});
 test('Clearing a Java sublist updates the original hand for matches and transfers', () => {
   const call = adapters();
   const hand = { items: [3, 1, 1, 1, 2] }, reserve = { items: [] };
@@ -334,8 +404,32 @@ function localData(seed: { prefs: unknown[]; images: unknown[] } = { prefs: [], 
   const invoke = (cls: string) => (self: object | null, name: string, ...args: unknown[]) =>
     map.get(cls)!(self, name, args, { args: [] }, cls);
   return { seed, runtime: env as typeof env & { restore(): Promise<void>; saveTables(): Promise<void> },
-    db: invoke('SQLiteDatabase'), prefs: invoke('SharedPreferences'), cursor: invoke('Cursor') };
+    db: invoke('SQLiteDatabase'), prefs: invoke('SharedPreferences'), cursor: invoke('Cursor'), utils: invoke('DatabaseUtils') };
 }
+
+test('computed cursor columns, bound scalar queries and autoincrement survive deletion and reload', async () => {
+  const first = localData(), { db, utils, cursor } = first;
+  const handle = db(null, 'openOrCreateDatabase', 'notes') as object;
+  db(handle, 'execSQL', 'CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT, edited INTEGER)');
+  const last = 'SELECT COALESCE(MAX(seq),0) FROM sqlite_sequence WHERE name=?';
+  assert.equal(utils(null, 'longForQuery', handle, last, ['notes']), 0n);
+  db(handle, 'execSQL', 'INSERT INTO notes (message) VALUES (?)', ['hello']);
+  db(handle, 'execSQL', 'INSERT INTO notes (message, edited) VALUES (?,?)', ['next', 3]);
+  const rows = db(handle, 'rawQuery', 'SELECT 1, edited IS NULL AS draft, edited IS NOT NULL FROM notes ORDER BY id') as object;
+  assert.equal(cursor(rows, 'getColumnIndex', 'draft'), 1);
+  assert.equal(cursor(rows, 'moveToFirst'), true); assert.equal(cursor(rows, 'getInt', 1), 1);
+  assert.equal(cursor(rows, 'moveToNext'), true); assert.equal(cursor(rows, 'getInt', 2), 1);
+  assert.equal(utils(null, 'longForQuery', handle, 'SELECT COUNT(edited) FROM notes'), 1n);
+  assert.equal(utils(null, 'queryNumEntries', handle, 'notes', 'edited IS NULL'), 1n);
+  assert.equal(utils(null, 'stringForQuery', handle, 'SELECT message FROM notes WHERE edited=?', ['3']), 'next');
+  db(handle, 'delete', 'notes', 'id=?', ['2']);
+  await first.runtime.saveTables();
+  const next = localData(first.seed); await next.runtime.restore();
+  const restored = next.db(null, 'openOrCreateDatabase', 'notes') as object;
+  assert.equal(next.utils(null, 'longForQuery', restored, last, ['notes']), 2n);
+  assert.equal(next.db(restored, 'insert', 'notes', 0, { values: new Map() }), 3n);
+  assert.throws(() => next.db(restored, 'rawQuery', 'SELECT randomblob(1000) FROM notes'), /SQLiteException/);
+});
 
 test('preferences preserve namespaces, primitive types, removals and the full signed long range across reload', async () => {
   const first = localData();

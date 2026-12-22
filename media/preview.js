@@ -45,7 +45,12 @@
     if (first) send('localPage', { id: first.value });
   });
   let appFrame, links;
+  const fallback = $('static-preview');
+  fallback.addEventListener('click', () => {
+    if (!busy && appFrame?.alternative) send('localPage', { id: appFrame.alternative });
+  });
   function clearDocument() {
+    fallback.hidden = true;
     links?.close();
     links = undefined;
     appFrame?.port.close();
@@ -143,11 +148,20 @@
     }
     if (Number.isSafeInteger(data.serviceId)) {
       const { port1, port2 } = new MessageChannel();
-      const session = appFrame = { id: data.serviceId, port: port1, canvas: data.canvas, pending: new Set(), notice: data.rail ? '正在加载车站目录…' : '' };
+      const session = appFrame = { id: data.serviceId, selected, port: port1, canvas: data.canvas, pending: new Set(), notice: data.rail ? '正在加载车站目录…' : '' };
       port1.onmessage = event => {
         if (session !== appFrame || !event.data || typeof event.data !== 'object') return;
         if (data.canvas) {
           if (event.data.type === 'diagnostic' && typeof event.data.message === 'string') {
+            if (event.data.stopped === true) {
+              const layout = pages.find(p => p.id.startsWith('layout:'));
+              const alternative = layout ?? pages.find(p => p.id === 'images');
+              if (alternative) {
+                session.alternative = alternative.id;
+                fallback.hidden = false;
+                fallback.textContent = layout ? '查看静态布局' : '查看包内图片';
+              }
+            }
             session.issue = event.data.message.slice(0, 200);
             session.issues ??= new Set();
             if (session.issues.size < 16) session.issues.add(session.issue);
@@ -205,12 +219,16 @@
       $('error').hidden = !data.error; $('error').textContent = data.error ?? '';
       $('load').textContent = ready ? '重新加载预览' : '加载预览';
       $('reload').hidden = !data.source; $('progress-area').hidden = !busy;
-      const running = { web: '包内网页', layout: '布局预览', canvas: '交互画布', activity: '交互界面', info: '安装包信息' }[data.local?.kind] ?? '资源已读取';
+      const running = { web: '包内网页', layout: '布局预览', canvas: '交互画布', activity: '交互界面', images: '静态图片', info: '安装包信息' }[data.local?.kind] ?? '资源已读取';
       $('status').textContent = ready ? running : busy ? '正在准备' : '等待加载';
       $('status').classList.toggle('ready', ready);
       for (const mode of ['phone', 'tablet']) $(mode).setAttribute('aria-pressed', String(data.mode === mode));
       $('device').className = data.mode;
       updateResource(data);
+      if (appFrame?.issue && selected === appFrame.selected) {
+        $('status').textContent = '界面受限';
+        $('status').classList.remove('ready');
+      }
       $('history').replaceChildren(); $('cache-count').textContent = `${data.history.length} / 5`;
       if (!data.history.length) { const p = document.createElement('p'); p.className = 'none'; p.textContent = '加载后的安装包会保留在这里，点击即可切换。'; $('history').append(p); }
       for (const item of data.history) {

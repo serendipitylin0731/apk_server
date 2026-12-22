@@ -7,6 +7,40 @@ import { openLocalApk } from '../src/local-apk';
 import { draw, forms, inflated, network, panels, recycled } from './ui-fixture';
 import { zip } from './helpers';
 
+test('static layouts expand includes and load only referenced package images, even without a DEX', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-include-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const large = Buffer.from(png); large.writeUInt32BE(65535, 16);
+  const name = path.join(dir, 'sample.apk');
+  const common = {
+    'AndroidManifest.xml': '<manifest package="com.example"><application/></manifest>',
+    'lib/arm64-v8a/libflutter.so': 'native', 'res/drawable/logo.png': png, 'assets/a<b>.png': png,
+    'assets/oversize.png': large, 'assets/unsafe.png': '<svg onload="alert(1)"><script>dangerous()</script></svg>'
+  };
+  await fs.writeFile(name, zip({ ...common,
+    'res/layout/activity_main.xml': '<LinearLayout><include layout="@layout/banner"/></LinearLayout>',
+    'res/layout/banner.xml': '<merge><TextView text="Header"/><ImageView src="@drawable/logo"/><include layout="@layout/activity_main"/></merge>'
+  }));
+  const layout = await openLocalApk(name, 'sample', () => {});
+  const result = await layout.display(layout.initial, 'nonce');
+  assert.equal(result.state.kind, 'layout');
+  assert.match(result.page, /Header/); assert.match(result.page, /无法展开布局/);
+  assert.equal(result.page.match(/data:image\/png;base64,/g)?.length, 1);
+  assert.doesNotMatch(result.page, /<script|dangerous/);
+  const other = await layout.display('images', 'nonce');
+  assert.equal(other.state.kind, 'images');
+  assert.equal(other.page.match(/<img /g)?.length, 2);
+  assert.doesNotMatch(other.page, /oversize|unsafe|dangerous|<script|a<b>/);
+  assert.match(other.page, /a&lt;b&gt;/);
+  await fs.writeFile(name, zip(common));
+  const native = await openLocalApk(name, 'native', () => {});
+  const initial = native.render(native.initial, 'nonce');
+  assert.equal(initial.state.kind, 'images'); assert.match(initial.state.detail, /未运行应用界面/);
+  assert.match(initial.page, /静态预览/); assert.ok(!initial.canvas);
+  assert.equal(native.render(native.initial, '"onclick="').state.kind, 'info');
+});
+
 test('an intent targeting a later manifest entry can open an unlinked secondary DEX on demand', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'apk-more-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

@@ -48,6 +48,54 @@ module.exports = function android(env) {
     });
   api('SystemClock', () => BigInt(Math.floor(performance.now())));
   api('Log', () => 0);
+  // Android's sparse arrays expose keys in numeric order even if inserted
+  // out of order. Use the same insertion point for lookups and append.
+  api('SparseArray SparseArrayCompat LongSparseArray SparseBooleanArray SparseIntArray SparseLongArray',
+    (o, name, args, m, type) => {
+      const [x, y] = args;
+      if (name === '<init>') { o.keys = []; o.values = []; return; }
+      const { keys, values } = o;
+      const at = i => {
+        if (!Number.isInteger(i) || i < 0 || i >= keys.length) throw env.error('ArrayIndexOutOfBoundsException');
+        return i;
+      };
+      const remove = (i, n) => { keys.splice(i, n); values.splice(i, n); };
+      switch (name) {
+        case 'size': return keys.length;
+        case 'isEmpty': return !keys.length;
+        case 'clear': keys.length = values.length = 0; return;
+        case 'keyAt': return keys[at(x)];
+        case 'valueAt': return values[at(x)];
+        case 'setValueAt': values[at(x)] = y; return;
+        case 'removeAt': remove(at(x), 1); return;
+        case 'removeAtRange': remove(at(x), env.bounded(y)); return;
+        case 'indexOfValue': return values.indexOf(x);
+        case 'containsValue': return values.includes(x);
+        case 'clone':
+          env.allocate(keys.length * 16);
+          return { ...o, keys: keys.slice(), values: values.slice() };
+      }
+      let lo = 0, hi = keys.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (keys[mid] < x) lo = mid + 1; else hi = mid;
+      }
+      const found = lo < keys.length && keys[lo] === x;
+      switch (name) {
+        case 'indexOfKey': return found ? lo : ~lo;
+        case 'containsKey':
+        case 'contains': return found;
+        case 'get': return found ? values[lo] : y ?? (m.result === 'J' ? 0n : 0);
+        case 'remove':
+        case 'delete': if (found) remove(lo, 1); return;
+        case 'append':
+        case 'put':
+          if (found) { values[lo] = y; return; }
+          env.bounded(keys.length + 1); env.allocate(16);
+          keys.splice(lo, 0, x); values.splice(lo, 0, y); return;
+        default: unsupported(type, name);
+      }
+    });
   api('View ViewParent MotionEvent KeyEvent', (o, name, [x, y], m, type) => {
     switch (name) {
       case '<init>':
@@ -112,9 +160,9 @@ module.exports = function android(env) {
         default: unsupported(type, name);
       }
     });
-  const controls = document.getElementById('controls');
   let owner, provider, previous = '';
   env.controls = async () => {
+    const controls = document.getElementById('controls');
     if (owner !== env.view) {
       owner = env.view; provider = null; previous = ''; controls.replaceChildren();
     }
@@ -137,7 +185,7 @@ module.exports = function android(env) {
       button.tabIndex = -1;
       button.textContent = label;
       button.dataset.bounds = bounds.join(',');
-      button.onclick = () => env.enqueue(() => call(provider, 'performAction', id, 16, 0));
+      button.onclick = () => env.enqueue(() => env.withView(() => call(provider, 'performAction', id, 16, 0), '无障碍操作'));
       fragment.append(button);
     }
     controls.replaceChildren(fragment);

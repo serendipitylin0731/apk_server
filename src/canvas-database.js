@@ -98,6 +98,14 @@ module.exports = function database(env) {
     check(table, '找不到数据表 ' + name);
     return table;
   }
+  function readable(db, key) {
+    if (id(key) !== 'sqlite_sequence') return tableFor(db, key);
+    const rows = [];
+    for (const t of db.tables.values()) {
+      if (t.serial && /\bAUTOINCREMENT\b/i.test(t.statement)) rows.push([t.name, t.serial]);
+    }
+    return { columns: ['name', 'seq'], rows };
+  }
   function column(table, key) {
     const position = table.columns.indexOf(id(key.trim()));
     check(position >= 0, '找不到数据列 ' + key);
@@ -120,6 +128,9 @@ module.exports = function database(env) {
       const at = column(table, p[1]), operator = p[2].trim().toUpperCase(), v = value(p[3], params);
       return row => {
         const x = row[at]; tick();
+        if (x == null || v == null) {
+          return operator === 'IS' ? x === v : operator === 'IS NOT' && x !== v;
+        }
         switch (operator) {
           case '!=':
           case '<>':
@@ -135,6 +146,43 @@ module.exports = function database(env) {
     });
     return row => tests.every(test => test(row));
   }
+  // Parse a bounded set of expressions. No SQL text is evaluated as code.
+  function projection(table, input) {
+    const parts = input.split(/ AS /i);
+    check(parts.length <= 2);
+    const label = parts[1] ? id(parts[1]) : input;
+    const fallback = /^(?:coalesce|ifnull)\((.+), *(-?\d+|NULL)\)$/i.exec(parts[0]);
+    const expression = fallback ? fallback[1].trim() : parts[0];
+    const aggregate = /^(count|max|min|sum|avg)\( *(\w+|\*) *\)$/i.exec(expression);
+    if (aggregate) {
+      const op = aggregate[1].toLowerCase(), key = aggregate[2];
+      check(key !== '*' || op === 'count');
+      const index = key === '*' ? -1 : column(table, key);
+      return { label, reduce(rows) {
+        let n = 0, result = null;
+        for (const row of rows) {
+          tick();
+          const v = index === -1 ? 1 : row[index];
+          if (v == null) continue;
+          n++;
+          if (op === 'sum' || op === 'avg') result = (result ?? 0) + (Number(v) || 0);
+          else if (op !== 'count' && (result == null || (op === 'max' ? v > result : v < result))) result = v;
+        }
+        if (op === 'count') return n;
+        if (!n) return fallback ? value(fallback[2], []) : null;
+        return op === 'avg' ? result / n : result;
+      } };
+    }
+    const test = /^(\w+) IS (NOT )?NULL$/i.exec(expression);
+    if (test) {
+      const i = column(table, test[1]);
+      return { label, read: row => +((row[i] == null) !== !!test[2]) };
+    }
+    if (/^-?\d+$/.test(expression)) return { label, read: () => Number(expression) };
+    const i = column(table, expression);
+    const missing = fallback ? value(fallback[2], []) : null;
+    return { label, read: row => row[i] ?? missing };
+  }
   function select(table, cols, where, args, order, max) {
     let rows = table.rows.filter(matcher(table, where, args));
     if (order) {
@@ -147,13 +195,17 @@ module.exports = function database(env) {
         return 0;
       });
     }
-    if (max) { check(/^\d+$/.test(max)); rows = rows.slice(0, Number(max)); }
     if (!cols || cols[0] === '*') cols = table.columns;
     bounded(cols.length, 48);
-    if (cols.length === 1 && /^count\(\*\)$/i.test(cols[0])) return { columns: cols, items: [[rows.length]], index: -1 };
-    const projection = cols.map(k => column(table, k));
-    env.allocate(rows.length * (cols.length * 8 + 24));
-    return { columns: cols, items: rows.map(row => projection.map(i => row[i])), index: -1 };
+    const fields = cols.map(k => projection(table, k)), columns = fields.map(f => f.label);
+    if (max) check(/^\d+$/.test(max));
+    if (fields.some(f => f.reduce)) {
+      check(fields.every(f => f.reduce));
+      return { columns, items: max && !Number(max) ? [] : [fields.map(f => f.reduce(rows))], index: -1 };
+    }
+    if (max) rows = rows.slice(0, Number(max));
+    env.allocate(rows.length * (fields.length * 8 + 24));
+    return { columns, items: rows.map(row => fields.map(f => f.read(row))), index: -1 };
   }
   function rawQuery(db, input, params) {
     const match = /^SELECT (.+?) FROM (\w+)(.*)$/i.exec(sql(input));
@@ -164,7 +216,17 @@ module.exports = function database(env) {
     const sort = / ORDER BY (.+)$/i.exec(rest);
     if (sort) { order = sort[1]; rest = rest.slice(0, sort.index); }
     if (rest) { check(/^ WHERE /i.test(rest)); where = rest.slice(7); }
-    return select(tableFor(db, match[2]), match[1].split(',').map(k => k.trim()), where, params, order, max);
+    const cols = [];
+    let start = 0, depth = 0;
+    for (let i = 0; i <= match[1].length; i++) {
+      const c = match[1][i];
+      if (c === '(') depth++;
+      if (c === ')') depth--;
+      check(depth >= 0 && depth <= 2);
+      if (c === ',' && !depth || !c) { cols.push(match[1].slice(start, i).trim()); start = i + 1; }
+    }
+    check(depth === 0);
+    return select(readable(db, match[2]), cols, where, params, order, max);
   }
   function setValues(table, row, values) {
     for (const [key, entry] of values) row[column(table, key)] = plain(entry);
@@ -239,10 +301,11 @@ module.exports = function database(env) {
     for (const db of stores.values()) db.tables.clear();
     legacy = []; usage = 0; count = 0; dirty = false;
     if (items.length && !Array.isArray(items[0])) { legacy = items; return; }
-    for (const [name, schema, rows] of items) {
+    for (const [name, schema, rows, serial] of items) {
       try {
         const table = create(dbFor(name), sql(schema));
         for (const row of rows) append(table, row.map(unpack));
+        if (Number.isSafeInteger(serial)) table.serial = Math.max(table.serial, serial);
       } catch { env.warn('部分预览数据无法恢复。'); }
     }
   };
@@ -259,7 +322,9 @@ module.exports = function database(env) {
         const entries = [];
         for (const db of stores.values()) {
           for (const table of db.tables.values()) {
-            entries.push([db.name, table.statement, table.rows.map(row => row.map(pack))]);
+            const entry = [db.name, table.statement, table.rows.map(row => row.map(pack))];
+            if (/\bAUTOINCREMENT\b/i.test(table.statement)) entry.push(table.serial);
+            entries.push(entry);
           }
         }
         await env.persist('images', entries);
@@ -278,6 +343,20 @@ module.exports = function database(env) {
       case 'clear': o.values.clear(); return;
       default: unsupported(type, name);
     }
+  });
+  api('DatabaseUtils', (o, name, [db, x, y, z], m, type) => {
+    if (name === 'queryNumEntries') {
+      const table = readable(db, x);
+      return BigInt(table.rows.filter(matcher(table, y, z)).length);
+    }
+    if (name !== 'longForQuery' && name !== 'stringForQuery') unsupported(type, name);
+    const result = rawQuery(db, x, y);
+    if (!result.items.length) throw error('SQLiteDoneException');
+    const v = result.items[0][0];
+    if (name === 'stringForQuery') return v == null ? 0 : String(v);
+    if (typeof v === 'bigint') return v;
+    if (typeof v === 'string' && /^[+-]?\d{1,19}$/.test(v)) return BigInt(v);
+    return Number.isFinite(Number(v)) ? BigInt(Math.trunc(Number(v))) : 0n;
   });
   api('SQLiteOpenHelper SQLiteDatabase', (o, name, a, m, type) => {
     const [x, y, z, u] = a;
@@ -301,7 +380,7 @@ module.exports = function database(env) {
       case 'isOpen': return true;
       case 'execSQL': execute(o, x, y); return;
       case 'rawQuery': return rawQuery(o, x, y);
-      case 'query': check(!a[4] && !a[5]); return select(tableFor(o, x), y, z, u, a[6], a[7]);
+      case 'query': check(!a[4] && !a[5]); return select(readable(o, x), y, z, u, a[6], a[7]);
       case 'insert':
       case 'insertOrThrow':
       case 'replace':

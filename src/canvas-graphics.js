@@ -3,7 +3,7 @@
 module.exports = function graphics(env) {
   'use strict';
   const { api, unsupported } = env;
-  const probe = document.createElement('canvas').getContext('2d');
+  let probe;
   const font = p => (p.face || '500') + ' ' + Math.min(1024, Math.max(.5, p.size)) +
     'px ' + (p.face === 'normal' ? 'AppTitle, ' : '') + 'system-ui, "Microsoft YaHei", sans-serif';
   const rgb = n => '#' + (n & 0xffffff).toString(16).padStart(6, '0');
@@ -59,7 +59,25 @@ module.exports = function graphics(env) {
       case 'centerY': return (o.top + o.bottom) / 2;
       case 'width': return o.right - o.left;
       case 'height': return o.bottom - o.top;
-      case 'contains': return x >= o.left && x < o.right && y >= o.top && y < o.bottom;
+      case 'contains':
+      case 'intersects':
+      case 'intersect':
+      case 'setIntersect': {
+        const pair = name === 'setIntersect' || !o;
+        const a = pair ? x : o;
+        if (name === 'contains' && typeof x !== 'object' && m.args.length === 2) {
+          return x >= a.left && x < a.right && y >= a.top && y < a.bottom;
+        }
+        const b = pair ? y : typeof x === 'object' ? x : { left: x, top: y, right: z, bottom: w };
+        if (name === 'contains') return a.left < a.right && a.top < a.bottom &&
+          a.left <= b.left && a.top <= b.top && a.right >= b.right && a.bottom >= b.bottom;
+        if (!(a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)) return false;
+        if (name !== 'intersects') {
+          o.left = Math.max(a.left, b.left); o.top = Math.max(a.top, b.top);
+          o.right = Math.min(a.right, b.right); o.bottom = Math.min(a.bottom, b.bottom);
+        }
+        return true;
+      }
       case 'offset': o.left += x; o.top += y; o.right += x; o.bottom += y; return;
       default: unsupported(type, name);
     }
@@ -114,7 +132,9 @@ module.exports = function graphics(env) {
       case 'setTextAlign': o.align = x === 'CENTER' ? 'center' : x === 'RIGHT' ? 'right' : 'left'; return;
       case 'setTextSize': o.size = x; return;
       case 'setTypeface': o.face = x === 'DEFAULT_BOLD' ? '700' : x; return x;
-      case 'measureText': probe.font = font(o); return probe.measureText(x).width;
+      case 'measureText':
+        probe ??= document.createElement('canvas').getContext('2d');
+        probe.font = font(o); return probe.measureText(x).width;
       case 'ascent': return -.82 * o.size;
       case 'descent': return .22 * o.size;
       case 'getFontMetrics':

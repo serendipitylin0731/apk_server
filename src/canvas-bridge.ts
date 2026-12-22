@@ -42,8 +42,9 @@ function valid(value: unknown, tables: boolean): value is unknown[] {
     return v.length === 1 ? text(v[0]) && base64(v[0]) : v.length === 2 && v[0] === 'i' && long(v[1]);
   }
   function table(item: unknown): boolean {
-    if (!Array.isArray(item) || item.length !== 3 || !text(item[0], 256) ||
+    if (!Array.isArray(item) || (item.length !== 3 && item.length !== 4) || !text(item[0], 256) ||
         !text(item[1], 4096) || !/^CREATE TABLE /i.test(item[1])) return false;
+    if (item.length === 4 && (!Number.isSafeInteger(item[3]) || item[3] < 0)) return false;
     const list: unknown = item[2];
     return Array.isArray(list) && (rows -= list.length) >= 0 &&
       list.every(row => Array.isArray(row) && row.length > 0 && row.length <= 48 && row.every(cell));

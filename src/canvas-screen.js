@@ -25,7 +25,7 @@ module.exports = function screen(env) {
     queue.length = 0;
     env.cancelPosts(); env.stopNetwork();
     const detail = String(reason?.message || reason?.javaType || '接口不受支持').slice(0, 160);
-    port?.postMessage({ type: 'diagnostic', message: detail });
+    port?.postMessage({ type: 'diagnostic', message: detail, stopped: true });
     port?.close();
     env.stopAudio();
     note.hidden = false;
@@ -159,7 +159,7 @@ module.exports = function screen(env) {
     }
     // Draws can enable targets after a deal or an animation completes.
     if (refresh || !animation || performance.now() - lastRefresh > 450) {
-      await env.controls();
+      await env.withView(env.controls, '无障碍控件');
       refresh = false;
       lastRefresh = performance.now();
     }
@@ -190,7 +190,7 @@ module.exports = function screen(env) {
   };
   function input(fn, kind) {
     if (ready && !stopped && !env.hidden()) env.enqueue(async () => {
-      await fn();
+      await env.withView(fn, '当前操作');
       refresh = true;
       env.invalidate();
     }, kind);
@@ -253,7 +253,7 @@ module.exports = function screen(env) {
     if (!env.host || resumed === !env.hidden()) return;
     resumed = !env.hidden();
     if (!resumed) { pointer = null; cancelAnimationFrame(animation); animation = 0; }
-    await env.lifecycle(env.host, resumed ? 'onResume' : 'onPause');
+    await env.withView(() => env.lifecycle(env.host, resumed ? 'onResume' : 'onPause'), '窗口状态更新');
     if (resumed) { refresh = true; env.invalidate(); }
   }
   document.addEventListener('visibilitychange', () => env.enqueue(synchronizeVisibility));

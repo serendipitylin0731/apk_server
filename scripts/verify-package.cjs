@@ -11,7 +11,7 @@ const { supported } = require('./build-runtime.cjs');
 const extensionModules = ['extension', 'local-apk', 'app-inspection', 'apk-service', 'apk-modules', 'apk-web-runtime', 'apk-archive', 'apk-layout', 'apk-resources', 'apk-web',
   'canvas-dex', 'canvas-compiler', 'canvas-page', 'canvas-resources', 'canvas-drawable', 'canvas-bridge', 'canvas-runtime', 'canvas-java', 'canvas-io',
   'canvas-network', 'canvas-navigation', 'canvas-activity', 'canvas-fragments', 'canvas-widgets', 'canvas-recycler', 'canvas-layout', 'canvas-android',
-  'canvas-bitmap', 'canvas-graphics', 'canvas-screen', 'canvas-audio', 'canvas-database', 'canvas-dialog', 'canvas-storage',
+  'apk-images', 'canvas-bitmap', 'canvas-graphics', 'canvas-screen', 'canvas-audio', 'canvas-database', 'canvas-dialog', 'canvas-storage',
   'rail-bridge', 'rail-catalog', 'rail-network', 'python-service', 'cache', 'io', 'types', 'webview', 'zip'];
 const mediaFiles = ['media/preview.js', 'media/preview.css', 'media/icon.png'];
 const runtimeDependencies = ['@xmldom/xmldom', 'acorn', 'parse5', 'yauzl'];

@@ -24,24 +24,30 @@ module.exports = function dialogs(env) {
       const view = typeof o.body === 'number' ? env.inflate(o.body) : o.body;
       dialog.append(env.widgets.state(view).el);
     }
-    const confirm = ([, listener], code) => {
-      if (listener) env.enqueue(() => call(listener, 'onClick', o, code));
-      close(o);
-    };
+    o.buttons = new Map();
     for (const [code, option] of [[-3, o.neutral], [-2, o.negative], [-1, o.positive]]) {
       if (!option) continue;
-      const btn = document.createElement('button');
-      btn.textContent = option[0]; btn.onclick = () => confirm(option, code); footer.append(btn);
+      // Expose the same Button to getButton() and to DOM input. A custom
+      // listener takes over dismissal, e.g. when validating an EditText.
+      const button = env.widgets.handle('Button');
+      o.buttons.set(code, button);
+      env.widgets.setText(button, option[0]);
+      button.itemClick = async () => {
+        if (current !== o) return;
+        if (option[1]) await call(option[1], 'onClick', o, code);
+        close(o);
+      };
+      footer.append(button.el);
     }
     dialog.append(footer);
     const input = dialog.querySelector('input');
     if (input) {
       input.setAttribute('aria-label', input.placeholder || o.title || '');
       input.addEventListener('keydown', event => {
-        if (event.key === 'Enter' && !event.isComposing && o.positive && current === o) {
-          event.preventDefault(); confirm(o.positive, -1);
+        if (event.key === 'Enter' && !event.isComposing && !event.defaultPrevented && o.positive && current === o) {
+          event.preventDefault(); o.buttons.get(-1).el.click();
         }
-      }, { capture: true });
+      });
     }
     dialog.showModal();
     if (input) { input.focus(); input.select(); }
@@ -60,6 +66,7 @@ module.exports = function dialogs(env) {
         case 'setNegativeButton': o.negative = [value(), y]; return o;
         case 'setNeutralButton': o.neutral = [value(), y]; return o;
         case 'setPositiveButton': o.positive = [value(), y]; return o;
+        case 'getButton': return o.buttons?.get(x)?.o ?? 0;
         case 'setOnCancelListener': o.cancel = x; return o;
         case 'setOnDismissListener': o.dismiss = x; return o;
         case 'setOnShowListener': o.show = x; return o;

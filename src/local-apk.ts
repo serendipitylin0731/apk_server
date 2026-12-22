@@ -2,7 +2,8 @@ import * as path from 'node:path';
 import { ApkArchive } from './apk-archive';
 import { inspectApk, type Inspection } from './app-inspection';
 import { parseApkResources, parseApkXml } from './apk-resources';
-import { buildApkLayout } from './apk-layout';
+import { buildApkLayout, buildImagePage } from './apk-layout';
+import { imageCandidates, readGallery, readImages } from './apk-images';
 import type { CanvasApp } from './canvas-page';
 import type { PythonApp } from './apk-service';
 import { aborted, Progress } from './types';
@@ -10,7 +11,7 @@ import { aborted, Progress } from './types';
 const mib = 1024 ** 2;
 interface Page { id: string; label: string; deferred?: string; webRoot?: string }
 export interface LocalState {
-  kind: 'web' | 'layout' | 'canvas' | 'activity' | 'info'; title: string; packageName: string; version: string; activity: string;
+  kind: 'web' | 'layout' | 'canvas' | 'activity' | 'images' | 'info'; title: string; packageName: string; version: string; activity: string;
   inspection?: Inspection; detail: string; pages: Page[]; selected: string;
 }
 export interface PageDocument { state: LocalState; page: string; rail?: PythonApp; api?: PythonApp; canvas?: CanvasApp }
@@ -18,6 +19,7 @@ export interface LocalApk {
   initial: string;
   activity(name: string, nonce: string, signal?: AbortSignal): Promise<PageDocument>;
   render(id: string, nonce: string): PageDocument;
+  display(id: string, nonce: string, signal?: AbortSignal): Promise<PageDocument>;
 }
 
 function webPriority(file: string): number {
@@ -198,7 +200,28 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
     const web = sources.flatMap(s => s.pages);
     if (preferWeb || !canvas && sources.length && rank(sources[0]) === 1) pages.unshift(...web);
     else pages.push(...web);
-    const initial = pages.find(page => !deferred.has(page.id))?.id ?? '';
+    // Do not decode package artwork while an interactive entry is starting.
+    const candidates = imageCandidates(apk);
+    const icon = table.resolve(app?.attributes['android:icon'] ?? '');
+    let drawableNames: Map<string, string> | undefined;
+    function bitmapPath(ref: string) {
+      if (!drawableNames) {
+        drawableNames = new Map<string, string>();
+        for (const key of candidates) {
+          if (!key.startsWith('res/')) continue;
+          drawableNames.set(key, key);
+          const parts = /^res\/(drawable|mipmap)(-[\w-]+)?\/([\w.-]+)\.\w+$/.exec(key);
+          if (!parts) continue;
+          const alias = '@' + parts[1] + '/' + parts[3];
+          if (!parts[2] || !drawableNames.has(alias)) drawableNames.set(alias, key);
+        }
+      }
+      return drawableNames.get(ref);
+    }
+    const primary = pages.find(page => !deferred.has(page.id));
+    const gallery = !primary && candidates.length ? await readGallery(apk, candidates, icon, signal) : undefined;
+    if (candidates.length && (!gallery || gallery.size)) pages.push({ id: 'images', label: '包内图片 · 静态预览' });
+    const initial = primary?.id ?? (gallery?.size ? 'images' : '');
     const webBuilder = web.length ? (await import('./apk-web')).buildApkWebPage : undefined;
     const railSetup = sources.some(s => s.rail) ? (await import('./rail-bridge')).installRailBridge : undefined;
     const apiSetup = sources.some(s => s.api) ? (await import('./apk-service')).installApiBridge : undefined;
@@ -221,12 +244,12 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
           detail: e instanceof Error ? e.message : '无法识别页面入口。' }, page: '' };
       } finally { archive.close(); }
     };
-    function render(id: string, nonce: string, target?: CanvasApp): PageDocument {
+    function render(id: string, nonce: string, target?: CanvasApp, images = gallery, needed?: Set<string>): PageDocument {
       if (id && !pages.some(page => page.id === id)) { throw new Error('选中的 APK 资源不存在。'); }
       const selected = target?.entries[0] ?? interactive.get(id);
       const runtime = target ?? canvas;
       const record = webPages.get(id);
-      const kind = selected?.kind ?? (record ? 'web' : id.startsWith('layout:') ? 'layout' : 'info');
+      const kind = selected?.kind ?? (record ? 'web' : id.startsWith('layout:') ? 'layout' : id === 'images' ? 'images' : 'info');
       const service = record && id === record.source.pages[0].id ? record.source.rail : undefined;
       const backend = record?.source.api;
       let detail = info, page = '';
@@ -253,7 +276,17 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
           page = webBuilder!(record.file, files, nonce, service ? railSetup : backend ? apiSetup : undefined, parameters);
         } else if (kind === 'layout') {
           detail = '单独查看 XML 时仅呈现布局。可从左侧选择交互界面测试控件事件。';
-          page = buildApkLayout(layouts.get(id.slice(7))!, table, nonce);
+          page = buildApkLayout(layouts.get(id.slice(7))!, table, nonce, layouts, ref => {
+            if (!ref) return;
+            const name = bitmapPath(ref);
+            if (!name) return;
+            needed?.add(name);
+            return images?.get(name);
+          });
+        } else if (kind === 'images') {
+          if (!images?.size) throw new Error('未找到符合预览大小和格式限制的图片。');
+          detail = (primary ? '' : info + ' ') + '显示包内的 ' + images.size + ' 张图片，未运行应用界面。';
+          page = buildImagePage(images, nonce);
         }
       } catch (error) {
         return { state: { ...meta, kind: 'info', detail: '此资源无法呈现。' + (error instanceof Error ? error.message : String(error)),
@@ -261,6 +294,18 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
       }
       return { state: { ...meta, activity: selected?.name ?? meta.activity, kind, detail: [detail, ...new Set(notes)].join(' '), pages, selected: id }, page, rail: service, api: backend, canvas: selected ? runtime : undefined };
     }
-    return { initial, render: (id, nonce) => render(id, nonce), activity };
+    async function display(id: string, nonce: string, abort?: AbortSignal) {
+      const needed = new Set<string>();
+      if (id !== 'images' || gallery) {
+        const doc = render(id, nonce, undefined, gallery, needed);
+        if (doc.state.kind !== 'layout' || !needed.size) return doc;
+      }
+      const archive = await ApkArchive.open(file, abort);
+      try {
+        const images = await (id === 'images' ? readGallery(archive, candidates, icon, abort) : readImages(archive, needed, abort));
+        return render(id, nonce, undefined, images);
+      } finally { archive.close(); }
+    }
+    return { initial, render: (id, nonce) => render(id, nonce), display, activity };
   } finally { nested?.close(); apk.close(); }
 }

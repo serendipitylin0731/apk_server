@@ -177,7 +177,7 @@ class Preview implements vscode.Disposable {
         this.enqueue(async () => {
           if (this.loaded !== local || !this.rendered) { return; }
           const name = previous.pages.find(page => page.id === id)?.deferred;
-          const next = name ? await local.apk.activity(name, this.nonce) : this.render(local, id);
+          const next = name ? await local.apk.activity(name, this.nonce) : await this.render(local, id);
           if (this.loaded !== local || !this.rendered || this.panel !== panel) return;
           this.rendered = next; this.error = undefined;
           await this.state(); await this.document();
@@ -214,10 +214,12 @@ class Preview implements vscode.Disposable {
     if (load) { await this.load(false); }
   }
 
-  private render(local: LoadedApk, id: string): PageDocument {
+  private async render(local: LoadedApk, id: string, signal?: AbortSignal): Promise<PageDocument> {
     if (id === local.apk.initial && local.home?.nonce === this.nonce) { return local.home.document; }
-    const document = local.apk.render(id, this.nonce);
-    if (id === local.apk.initial) { local.home = { nonce: this.nonce, document }; }
+    const nonce = this.nonce;
+    const document = await local.apk.display(id, nonce, signal);
+    aborted(signal);
+    if (id === local.apk.initial) { local.home = { nonce, document }; }
     return document;
   }
 
@@ -255,7 +257,7 @@ class Preview implements vscode.Disposable {
           } else {
             this.loaded.id = entry.id;
           }
-          this.rendered = this.render(this.loaded, this.loaded.apk.initial);
+          this.rendered = await this.render(this.loaded, this.loaded.apk.initial, controller.signal);
         } finally { subscription.dispose(); }
       });
     } finally {

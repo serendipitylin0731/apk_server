@@ -23,7 +23,7 @@ module.exports = function widgets(env) {
   const text = x => x === 0 || x == null ? '' : String(x.text ?? x.integer ?? x);
   const label = (x, type) => type === 'I' ? env.resource(x) : text(x);
   const color = n => '#' + (n & 0xffffff).toString(16).padStart(6, '0') + (n >>> 24).toString(16).padStart(2, '0');
-  const event = fn => env.enqueue(async () => { await fn(); env.invalidate(); });
+  const event = (fn, kind) => env.enqueue(async () => { await env.withView(fn, '控件操作'); env.invalidate(); }, kind);
   let count = 0, pixels = 0, radio = 0;
   const valueOf = s => s.edit ? s.el.value : s.label?.textContent ?? '';
   function longPress(s, el) {
@@ -34,7 +34,7 @@ module.exports = function widgets(env) {
         const r = el.getBoundingClientRect();
         const data = { x: (e.clientX - r.left) * env.density, y: (e.clientY - r.top) * env.density,
           action, pointer: e.pointerId, time: performance.now() };
-        env.enqueue(() => call(s.touch, 'onTouch', s.o, data), action === 2 ? 'move' : '');
+        env.enqueue(() => env.withView(() => call(s.touch, 'onTouch', s.o, data), '触摸操作'), action === 2 ? 'move' : '');
       }
     }
     el.onpointerdown = e => {
@@ -142,7 +142,7 @@ module.exports = function widgets(env) {
         const r = el.getBoundingClientRect();
         const action = { pointerdown: 0, pointermove: 2, pointerup: 1, pointercancel: 3 }[e.type];
         const ev = { x: (e.clientX - r.left) * env.density, y: (e.clientY - r.top) * env.density, action, pointer: e.pointerId };
-        env.enqueue(async () => { await env.dispatchTouch(o, ev); env.invalidate(); }, action === 2 ? 'move' : '');
+        event(() => env.dispatchTouch(o, ev), action === 2 ? 'move' : '');
       };
       return s;
     }
