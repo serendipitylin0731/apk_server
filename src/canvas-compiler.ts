@@ -91,7 +91,9 @@ function translate(dex: CanvasDex, body: MethodBody, budget: Budget) {
     const group = (range: boolean) => {
       const base = word();
       if (range) {
-        ensure(hi <= 64);
+        // Kotlin default masks and wide Compose arguments can span more
+        // than 64 words. Every register and the callee arity are checked.
+        ensure(hi <= 97);
         return Array.from({ length: hi }, (_, i) => register(base + i));
       }
       ensure(b <= 5);

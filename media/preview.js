@@ -154,7 +154,7 @@
         if (data.canvas) {
           if (event.data.type === 'diagnostic' && typeof event.data.message === 'string') {
             if (event.data.stopped === true) {
-              const layout = pages.find(p => p.id.startsWith('layout:'));
+              const layout = pages.find(p => p.id.startsWith('layout:') || p.id.startsWith('portable:'));
               const alternative = layout ?? pages.find(p => p.id === 'images');
               if (alternative) {
                 session.alternative = alternative.id;
@@ -243,6 +243,8 @@
       else { $('progress').removeAttribute('value'); $('transferred').textContent = data.transfer ? `${size(data.transfer.received)} · 总大小未知` : ''; }
     } else if (data.type === 'localDocument') {
       showDocument(data);
+    } else if (data.type === 'canvasMemory' && appFrame?.canvas && appFrame.id === data.serviceId) {
+      appFrame.port.postMessage({ memory: data.bytes });
     } else if (data.type === 'canvasVisibility' && appFrame?.canvas && appFrame.id === data.serviceId) {
       appFrame.port.postMessage({ visible: data.visible });
     } else if (data.type === 'serviceReply' && appFrame && appFrame.id === data.serviceId && appFrame.pending.delete(data.id)) {

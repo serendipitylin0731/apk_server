@@ -182,6 +182,7 @@ module.exports = function activity(env) {
       throw error('ActivityNotFoundException', '没有可打开的应用内目标页面');
     }
   }
+  env.launchActivity = launch;
   env.extend('Activity Context', (o, name, a, m, type, next) => {
     const [x, y] = a;
     switch (name) {

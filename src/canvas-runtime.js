@@ -32,7 +32,9 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     }
   }
   function allocate(n) {
-    if (!Number.isSafeInteger(n) || n < 0 || (bytes += n) > 64 * 1024 * 1024) { fail('本次操作分配的内存过多'); }
+    if (!Number.isSafeInteger(n) || n < 0 || !Number.isSafeInteger(data.memory) || (bytes += n) > data.memory / 6) {
+      fail('本次操作超过当前可用内存预算');
+    }
   }
   const bounded = (x, limit = 262144) => {
     if (!Number.isSafeInteger(x) || x < 0 || x > limit) { fail('数组或字符串长度超限'); }
@@ -119,6 +121,12 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     if (field.name === 'SDK_INT') return 35;
     if (field.name === 'VERSION' && classes[field.owner] === 'Build') return '15';
     if (field.name === 'INSTANCE' && classes[field.owner] === 'Unit') return {};
+    if (types[field.owner].startsWith('Landroidx/compose/')) {
+      if (field.type === 'J') return 0n;
+      if (field.type.length === 1) return 0;
+      if (!statics.has(i)) statics.set(i, { token: field.name });
+      return statics.get(i);
+    }
     if (field.name === 'TRUE' || field.name === 'FALSE') return { integer: Number(field.name === 'TRUE') };
     return field.name;
   }
@@ -212,13 +220,15 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
       if (found !== undefined) return code[found](...values);
     }
     if (code[id]) return code[id](...values);
+    if (method.native) throw new MissingApi('需要原生库实现 ' + classes[method.owner] + '.' + method.name);
     if (mode === 1 && parents[method.owner] >= 0) {
       const inherited = find(method.owner, signatures[id]);
       if (inherited !== undefined) return code[inherited](...values);
     }
     const self = isStatic ? null : values.shift();
     if (self === 0) throw error('NullPointerException', method.name);
-    const owner = native[id], api = libraries.get(types[roots[method.owner]]) ?? libraries.get(owner);
+    const owner = native[id], descriptor = types[roots[method.owner]];
+    const api = libraries.get(descriptor) ?? (descriptor.startsWith('Landroidx/compose/') ? env.compose : libraries.get(owner));
     if (!api) throw new MissingApi('未适配的接口 ' + owner + '.' + method.name);
     for (let i = 0; i < values.length; i++) values[i] = fromBits(method.args[i], values[i]);
     const result = api(self, method.name, values, method, owner);
@@ -248,6 +258,24 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
   }
   const env = {
     has(o, name, count) { return !!callback(o, name, count); },
+    callFunction(o, ...args) {
+      const fn = lambda(o, 'invoke', args.length);
+      if (fn) return fn(o, ...args);
+      let bridge;
+      for (let t = o?.t; t >= 0; t = parents[t]) {
+        for (const id of table[t].values()) {
+          const m = methods[id];
+          if (m.name !== 'invoke' || m.static || m.args.length !== args.length) continue;
+          if (m.args.every(type => type === 'Ljava/lang/Object;')) bridge = id;
+          else return code[id](o, ...args.map((v, i) => {
+            const type = m.args[i];
+            return type.length === 1 ? toBits(type, v?.integer ?? v) : v;
+          }));
+        }
+      }
+      if (bridge !== undefined) return code[bridge](o, ...args.map(v => typeof v === 'number' ? { integer: v } : v));
+      throw new MissingApi('未找到对应的 Kotlin 回调');
+    },
     maybe(o, name, ...args) { return callback(o, name, args.length)?.(o, ...args); },
     extend(names, fn) {
       for (const type of names.split(' ')) {
@@ -263,6 +291,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     },
     api(names, fn) { for (const name of names.split(' ')) libraries.set(name, fn); },
     unsupported(type, name) { throw new MissingApi('暂不支持接口 ' + type + '.' + name); },
+    missingApi(e) { return e instanceof MissingApi; },
     // Only an adapter gap may be isolated at a UI callback boundary.
     // Resource limits, invalid code and application exceptions remain fatal.
     async withView(fn, context) {

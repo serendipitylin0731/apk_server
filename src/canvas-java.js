@@ -315,6 +315,11 @@ module.exports = function java(env) {
     switch (name) {
       case 'currentTimeMillis': return BigInt(Date.now());
       case 'nanoTime': return BigInt(Math.floor(performance.now() * 1000000));
+      case 'load':
+      case 'loadLibrary':
+        if (type !== 'System') unsupported(type, name);
+        env.warn('代码请求加载原生库。预览仅运行兼容的界面代码，JNI 方法不可用。');
+        return;
       case 'clone': return copy(o);
       case 'asList': return { items: x };
       case 'copyOf': return copy(x, y);

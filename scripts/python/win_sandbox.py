@@ -115,7 +115,9 @@ def private_job():
     job = check(api(kernel, "CreateJobObjectW", HANDLE, PTR, STRING)(None, None))
     configure = api(kernel, "SetInformationJobObject", BOOL, HANDLE, DWORD, PTR, DWORD)
     # KILL_ON_JOB_CLOSE, ACTIVE_PROCESS, PROCESS_MEMORY and JOB_MEMORY.
-    budget = 224 * 1024**2
+    budget = int(os.environ.pop("APK_PREVIEW_MEMORY_BYTES"))
+    if budget <= 0:
+        raise RuntimeError("isolation memory budget")
     limits = JobLimits(flags=0x2000 | 0x08 | 0x100 | 0x200, count=1, process_memory=budget, job_memory=budget)
     check(configure(job, 9, ref(limits), c.sizeof(limits)))
     check(configure(job, 4, ref(DWORD(0xff)), 4))  # No clipboard or desktop access.

@@ -339,6 +339,19 @@ test('rectangle hit tests distinguish touching edges from overlap and leave quer
   assert.deepEqual(box, { left: 2, top: 3, right: 5, bottom: 5 });
 });
 
+test('a live change in memory allowance applies on the next callback without restarting the APK', () => {
+  type Runtime = { start(): void; reset(): void; allocate(n: number): void };
+  let runtime!: Runtime;
+  const data = { types: [], methods: [], initial: [], memory: 600 };
+  launch(data, () => ({}), [(env: Runtime) => { runtime = env; env.start = () => {}; }], 0, () => []);
+  runtime.allocate(100);
+  assert.throws(() => runtime.allocate(1), /内存预算/);
+  runtime.reset(); data.memory = 300;
+  assert.throws(() => runtime.allocate(51), /内存预算/);
+  runtime.reset(); data.memory = 1200;
+  assert.doesNotThrow(() => runtime.allocate(200));
+});
+
 test('a missing UI API only interrupts its callback when a view exists, limits still stop execution', async () => {
   type Runtime = { start(): void; view?: object; warn(s: string): void; unsupported(t: string, n: string): never;
     bounded(n: number): void; withView(cb: () => unknown, context: string): Promise<unknown> };

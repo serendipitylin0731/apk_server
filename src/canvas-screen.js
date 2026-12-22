@@ -267,6 +267,11 @@ module.exports = function screen(env) {
       port = event.ports[0];
       env.level = event.data.level || 0;
       port.onmessage = ({ data: reply }) => {
+        if (Number.isSafeInteger(reply.memory) && reply.memory > 0) {
+          data.memory = reply.memory;
+          env.childMemory(reply.memory);
+          return;
+        }
         if (typeof reply.visible === 'boolean') {
           hostHidden = !reply.visible;
           env.childVisible(reply.visible);

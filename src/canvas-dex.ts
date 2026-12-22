@@ -6,7 +6,7 @@ export function ensure(ok: unknown, why = '数据越界'): asserts ok {
   if (!ok) { throw new Error('DEX ' + why); }
 }
 export interface DexMethod {
-  owner: number; name: string; args: string[]; result: string; static?: boolean;
+  owner: number; name: string; args: string[]; result: string; static?: boolean; native?: boolean;
 }
 export interface DexField { owner: number; name: string; type: string }
 export interface Handler { start: number; end: number; targets: [number, number][] }
@@ -238,7 +238,7 @@ export function readDex(source: Buffer | readonly Buffer[], roots?: readonly str
     };
     function readBody(id: number, pos: number) {
       const registers = u16(pos), inputs = u16(pos + 2), tries = u16(pos + 6), words = u32(pos + 12);
-      ensure(registers <= 128 && inputs <= registers && tries <= 128 && words && words <= 16000 &&
+      ensure(registers <= 256 && inputs <= registers && tries <= 128 && words && words <= 16000 &&
         (wordsLeft -= words) >= 0 && (handlerBudget -= tries) >= 0, '方法体超限');
       const method = methods[id];
       const needed = method.args.reduce((k, arg) => k + (arg === 'D' || arg === 'J' ? 2 : 1), method.static ? 0 : 1);
@@ -310,6 +310,7 @@ export function readDex(source: Buffer | readonly Buffer[], roots?: readonly str
             ensure(methods[id].owner === owner && !defined.has(id));
             defined.add(id);
             methods[id].static = !!(flags & 8);
+            if (flags & 0x100) methods[id].native = true;
             if (offset) readBody(id, offset);
           }
         }

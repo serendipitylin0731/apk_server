@@ -5,6 +5,7 @@ import { interfaceResources } from './canvas-resources';
 import { dimensions } from './apk-images';
 import { dexLimits, ensure, readDex } from './canvas-dex';
 import { compileCanvas } from './canvas-compiler';
+import { requireMemory } from './memory';
 import launch = require('./canvas-runtime');
 import java = require('./canvas-java');
 import streams = require('./canvas-io');
@@ -17,6 +18,7 @@ import dialogs = require('./canvas-dialog');
 import audio = require('./canvas-audio');
 import android = require('./canvas-android');
 import widgets = require('./canvas-widgets');
+import compose = require('./canvas-compose');
 import recycler = require('./canvas-recycler');
 import layouts = require('./canvas-layout');
 import drawable = require('./canvas-drawable');
@@ -26,13 +28,15 @@ import navigation = require('./canvas-navigation');
 import screen = require('./canvas-screen');
 
 const adapters = [java, streams, network, bitmap, graphics, storage, database, dialogs, audio, android,
-  widgets, recycler, layouts, drawable, activity, fragments, navigation, screen];
+  widgets, recycler, layouts, drawable, activity, fragments, navigation, compose, screen];
 export interface CanvasEntry {
   name: string;
   type: number;
   kind: 'canvas' | 'activity';
 }
 export interface CanvasApp {
+  compose: boolean;
+  partial: boolean;
   assets: ReadonlyMap<string, number>;
   entries: CanvasEntry[];
   render(nonce: string, type?: number): string;
@@ -46,12 +50,21 @@ export async function prepareCanvas(apk: ApkArchive, table: ApkResourceTable, ap
   layouts: ReadonlyMap<string, Buffer>, signal?: AbortSignal, preferred?: string): Promise<CanvasApp> {
   ensure(app.dex.length <= dexLimits.files, '代码文件过多');
   const inputs: Buffer[] = [];
-  let budget = dexLimits.bytes;
-  for (const file of app.dex) {
+  const memory = await requireMemory();
+  // Keep room for the linked code, resource tables and serialized page.
+  let budget = Math.min(dexLimits.bytes, Math.floor(memory / 4));
+  // Debug builds often split application classes and large platform
+  // libraries into different DEX files. Retain small shards first when
+  // they cannot all fit. The same aggregate and per-method limits apply.
+  const partial = app.dex.reduce((sum, name) => sum + apk.size(name)!, 0) > budget;
+  const files = partial ? app.dex.slice().sort((a, b) => apk.size(a)! - apk.size(b)!) : app.dex;
+  for (const file of files) {
     const size = apk.size(file)!;
-    ensure((budget -= size) >= 0, '代码文件合计超过 24 MiB，保留可单独打开的资源');
+    if (size > budget) continue;
+    budget -= size;
     inputs.push(await apk.read(file, size, signal));
   }
+  ensure(inputs.length, '代码文件超过当前解析预算，保留可单独打开的资源');
   const packageName = app.pkg;
   const selected = preferred ? [preferred] : app.activities.slice(0, 24);
   const roots = selected.map(descriptor);
@@ -78,7 +91,9 @@ export async function prepareCanvas(apk: ApkArchive, table: ApkResourceTable, ap
   const entries: CanvasEntry[] = [];
   const drawing = methods.some((m, i) => own.has(i) && m.name === 'onDraw' && m.args[0] === 'Landroid/graphics/Canvas;');
   const widgets = methods.some(m => m.name === 'setContentView' && m.args[0] === 'I');
-  const setsContent = methods.some(m => ['setContentView', 'addContentView', 'setListAdapter', 'beginTransaction'].includes(m.name)
+  const composition = methods.some(m => types[m.owner] === 'Landroidx/activity/compose/ComponentActivityKt;' &&
+    (m.name === 'setContent' || m.name === 'setContent$default'));
+  const setsContent = composition || methods.some(m => ['setContentView', 'addContentView', 'setListAdapter', 'beginTransaction'].includes(m.name)
     || m.name === '<init>' && activities.has(types[m.owner]) && m.args[0] === 'I');
   for (const name of new Set([...selected, ...app.activities.slice(0, 512)])) {
     const type = types.indexOf(descriptor(name));
@@ -106,13 +121,13 @@ export async function prepareCanvas(apk: ApkArchive, table: ApkResourceTable, ap
     assetBudget -= size; assets.set(file, size);
   }
   const manifest = app.manifestEntries.map(entry => ({ ...entry, label: table.resolve(entry.label).slice(0, 240) }));
-  const payload = { ...data, packageName, internet: app.internet, manifest, activities: entries, assets: [...assets], ...resources.payload };
+  const payload = { ...data, memory, packageName, internet: app.internet, manifest, activities: entries, assets: [...assets], ...resources.payload };
   // Identifiers and resource text are data. Only the compiler's fixed
   // instruction templates and validated numbers form executable source.
   const serialized = JSON.stringify(payload).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e').replaceAll('&', '\\u0026');
   ensure(serialized.length < 3200000, '界面数据过大');
   const entry = '(' + launch.toString() + ')(' + serialized + ',' + script + ',[' + adapters.map(fn => fn.toString()).join(',') + '],';
-  return { assets, entries, render(nonce, type = entries[0].type) {
+  return { assets, entries, partial, compose: composition, render(nonce, type = entries[0].type) {
     ensure(entries.some(e => e.type === type), '未知的页面入口');
     if (!/^[a-zA-Z0-9+/_=-]+$/.test(nonce)) { throw new Error('无效的页面随机数。'); }
     return `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">

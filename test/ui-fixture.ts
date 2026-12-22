@@ -192,6 +192,41 @@ export function forms(pkg = 'demo.survey', lambda = false, byName = false) {
     'classes.dex': first.encode(), 'classes2.dex': second.encode() });
 }
 
+// The Activity, content, event and label callbacks are DEX methods. No
+// activity_main.xml, vendor APK or real framework library is needed.
+export function composeCounter(pkg: string) {
+  const home = 'L' + pkg.replaceAll('.', '/') + '/Home;', label = home.replace('Home;', 'Caption;');
+  const component = 'Landroidx/activity/ComponentActivity;', composer = 'Landroidx/compose/runtime/Composer;';
+  const state = 'Landroidx/compose/runtime/MutableIntState;', function0 = 'Lkotlin/jvm/functions/Function0;';
+  const function2 = 'Lkotlin/jvm/functions/Function2;', function3 = 'Lkotlin/jvm/functions/Function3;';
+  const dex = new DexSample();
+  dex.define(home, component, [function0, function2]);
+  dex.define(label, 'Ljava/lang/Object;', [function3]);
+  const field = dex.get(0, 8, home, 'count', state);
+  dex.body(home, 'onCreate', [bundle], [
+    ...dex.call(component, 'onCreate', [bundle], [8, 9], 'V', 0x6f),
+    ...dex.constant(0, 0), ...dex.call('Landroidx/compose/runtime/SnapshotIntStateKt;', 'mutableIntStateOf', ['I'], [0], state, 0x71),
+    0x010c, 0x815b, field[1],
+    ...dex.call('Landroidx/activity/compose/ComponentActivityKt;', 'setContent',
+      [component, 'Landroidx/compose/runtime/CompositionContext;', function2], [8, 0, 8], 'V', 0x71)
+  ]);
+  dex.body(home, 'invoke', [composer, 'I'], [
+    ...field, ...dex.call(state, 'getIntValue', [], [0], 'I', 0x72), 0x010a,
+    ...dex.call('Ljava/lang/Integer;', 'toString', ['I'], [1], str, 0x71), 0x020c,
+    ...dex.call('Landroidx/compose/material3/TextKt;', 'Text', [str, composer, 'I'], [2, 9, 10], 'V', 0x71),
+    ...dex.create(3, label), ...dex.call(label, '<init>', [], [3]),
+    ...dex.call('Landroidx/compose/material3/ButtonKt;', 'Button', [function0, function3, composer, 'I'], [8, 3, 9, 10], 'V', 0x71)
+  ]);
+  dex.body(label, 'invoke', ['Landroidx/compose/foundation/layout/RowScope;', composer, 'I'], [
+    ...dex.string(0, 'Next'), ...dex.call('Landroidx/compose/material3/TextKt;', 'Text', [str, composer, 'I'], [0, 10, 11], 'V', 0x71)
+  ]);
+  dex.body(home, 'invoke', [], [
+    ...field, ...dex.call(state, 'getIntValue', [], [0], 'I', 0x72), 0x010a, 0x01d8, 0x0101,
+    ...dex.call(state, 'setIntValue', ['I'], [0, 1], 'V', 0x72)
+  ]);
+  return zip({ 'AndroidManifest.xml': manifest(pkg), 'classes.dex': dex.encode() });
+}
+
 function layoutTable() {
   const block = (type: number, header: number, length: number) => {
     const b = Buffer.alloc(length);

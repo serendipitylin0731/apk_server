@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import type { PythonBundle, ApiRequest, ApiReply } from './apk-service';
 import type { RailDownload } from './rail-network';
 import { ServiceError } from './types';
+import { requireMemory } from './memory';
 
 type Download = (url: string, headers: unknown, signal: AbortSignal) => Promise<RailDownload>;
 interface Pending { resolve: (reply: ApiReply) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }
@@ -14,14 +15,6 @@ const windows = process.platform === 'win32';
 const isolation = windows
   ? '无法启用 Windows 受限令牌或作业对象。请在本地 NTFS 工作区中加载预览。'
   : '无法启用包内 Python 服务隔离。请使用支持 Landlock ABI 3 和 seccomp 的 Linux x64 系统。';
-
-export function checkServiceMemory(meminfo: string | number): void {
-  const available = typeof meminfo === 'number' ? meminfo
-    : Number(/^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)?.[1]) * 1024;
-  if (!Number.isSafeInteger(available) || available < 512 * mib) {
-    throw new ServiceError('当前可用内存不足 512 MiB 或无法确认余量，已暂停启动包内 Python 服务。请释放内存后重新加载。');
-  }
-}
 
 async function scratchParent(workspace: string): Promise<string> {
   if (windows) {
@@ -38,13 +31,13 @@ async function scratchParent(workspace: string): Promise<string> {
   return tmp;
 }
 
-function launchWindows(runtime: string, directory: string): ChildProcess {
+function launchWindows(runtime: string, directory: string, budget: number): ChildProcess {
   const bin = path.join(runtime, 'windows');
   return spawn(path.join(bin, 'python.exe'),
     ['-I', '-B', '-S', '-u', '-X', 'utf8', path.join(bin, 'win_sandbox.py')], {
       cwd: directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
       env: {
-        SystemRoot: process.env.SystemRoot, windir: process.env.windir,
+        SystemRoot: process.env.SystemRoot, windir: process.env.windir, APK_PREVIEW_MEMORY_BYTES: String(budget),
         TEMP: directory, TMP: directory, TMPDIR: directory, HOME: directory,
         USERPROFILE: directory, HOMEDRIVE: directory.slice(0, 2), HOMEPATH: directory.slice(2),
         LOCALAPPDATA: directory, APPDATA: directory, ProgramData: directory, ALLUSERSPROFILE: directory,
@@ -71,7 +64,9 @@ export class PythonService {
 
   private async start(runtime: string, workspace: string, bundle: PythonBundle): Promise<void> {
     if ((!windows && process.platform !== 'linux') || process.arch !== 'x64') { throw new ServiceError(isolation); }
-    checkServiceMemory(windows ? os.freemem() : await fs.readFile('/proc/meminfo', 'utf8').catch(() => ''));
+    // Allow for the interpreter and buffers, plus simultaneous copies of
+    // base64 input, decoded archives and extracted modules during startup.
+    const budget = await requireMemory(48 * mib + 6 * (bundle.app.length + bundle.requirements.length));
     const tmp = await scratchParent(workspace);
     const directory = await fs.mkdtemp(path.join(tmp, 'apk-preview-service-'));
     try {
@@ -80,10 +75,10 @@ export class PythonService {
         if (this.failure) { throw this.failure; }
         // Use an inherited descriptor so spaces and colons in the extension
         // path cannot change the set of libraries loaded by ld.so.
-        const child = !guard ? launchWindows(runtime, directory) : spawn(path.join(runtime, 'bin', 'python3.13'),
+        const child = !guard ? launchWindows(runtime, directory, budget) : spawn(path.join(runtime, 'bin', 'python3.13'),
           ['-I', '-B', '-S', '-u', path.join(runtime, 'worker.py')], {
             cwd: directory, stdio: ['pipe', 'pipe', 'ignore', guard.fd],
-            env: { LD_PRELOAD: '/proc/self/fd/3', LC_ALL: 'C.UTF-8', TMPDIR: directory,
+            env: { LD_PRELOAD: '/proc/self/fd/3', LC_ALL: 'C.UTF-8', TMPDIR: directory, APK_PREVIEW_MEMORY_BYTES: String(budget),
               MALLOC_ARENA_MAX: '1', MALLOC_MMAP_THRESHOLD_: '131072', MALLOC_TRIM_THRESHOLD_: '131072' }
           });
         this.child = child;

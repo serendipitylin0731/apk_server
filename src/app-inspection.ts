@@ -55,8 +55,7 @@ export function inspectApk(apk: ApkArchive, manifest: ApkXmlNode) {
     .map(n => attr(n, 'name').replace(/^android\.permission\./, '').slice(0, 128)).filter(Boolean))].slice(0, 64);
   if (apk.abis.size) components.push('原生库 ' + [...apk.abis].sort().join('、'));
   if (apk.abis.size) limits.push('不会执行 JNI 或 .so 原生库。');
-  const unsupported = engines.filter(e => ['Unity', 'Flutter', 'React Native', 'Jetpack Compose'].includes(e));
-  if (unsupported.length) limits.push('检测到 ' + unsupported.join('、') + ' 依赖，暂不支持这些框架的渲染引擎。');
+  if (engines.includes('Jetpack Compose')) limits.push('可重建部分 Compose 控件，系统权限、后台任务和部分效果不可用。');
   if (components.length && entries.some(c => ['service', 'receiver', 'provider'].includes(c.name))) {
     limits.push('不启动 Android 系统服务、广播或内容提供器。');
   }

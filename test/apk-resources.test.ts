@@ -96,3 +96,27 @@ test('array resources expose string and integer values and bound the number of m
   table.writeUInt32LE(1000, table.length - chunk.length + 40);
   assert.throws(() => parseApkResources(table), /数组资源边界/);
 });
+
+test('compiled launch themes inherit splash attributes and stop on parent cycles', () => {
+  const strings = pool(['unused']), types = pool(['style']), keys = pool(['Child', 'Parent']);
+  const chunk = block(0x201, 24, 32 + 56);
+  chunk[8] = 1;
+  chunk.writeUInt32LE(2, 12); chunk.writeUInt32LE(32, 16); chunk.writeUInt32LE(4, 20);
+  chunk.writeUInt32LE(28, 28);
+  for (let i = 0; i < 2; i++) {
+    const off = 32 + i * 28;
+    chunk.writeUInt16LE(16, off); chunk.writeUInt16LE(1, off + 2);
+    chunk.writeUInt32LE(i, off + 4); chunk.writeUInt32LE(i ? 0x7f010000 : 0x7f010001, off + 8);
+    chunk.writeUInt32LE(1, off + 12); chunk.writeUInt32LE(i ? 0x0101062c : 0x0101062d, off + 16);
+    chunk.writeUInt16LE(8, off + 20); chunk[off + 23] = i ? 0x1c : 1;
+    chunk.writeUInt32LE(i ? 0xff445566 : 0x7f020005, off + 24);
+  }
+  const pkg = block(0x200, 288, 288 + types.length + keys.length + chunk.length);
+  pkg.writeUInt32LE(0x7f, 8); pkg.writeUInt32LE(288, 268); pkg.writeUInt32LE(288 + types.length, 276);
+  Buffer.concat([types, keys, chunk]).copy(pkg, 288);
+  const table = block(2, 12, 12 + strings.length + pkg.length);
+  table.writeUInt32LE(1, 8); Buffer.concat([strings, pkg]).copy(table, 12);
+  assert.deepEqual({ ...parseApkResources(table).theme('@style/Child') }, {
+    windowSplashScreenBackground: '#ff445566', windowSplashScreenAnimatedIcon: '@0x7f020005'
+  });
+});

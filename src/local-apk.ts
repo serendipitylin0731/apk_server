@@ -1,9 +1,11 @@
 import * as path from 'node:path';
 import { ApkArchive } from './apk-archive';
-import { inspectApk, type Inspection } from './app-inspection';
+import { inspectApk, qualifiedName, type Inspection } from './app-inspection';
 import { parseApkResources, parseApkXml } from './apk-resources';
 import { buildApkLayout, buildImagePage } from './apk-layout';
 import { imageCandidates, readGallery, readImages } from './apk-images';
+import { portableLayouts } from './apk-portable';
+import { launchWindow } from './apk-launch';
 import type { CanvasApp } from './canvas-page';
 import type { PythonApp } from './apk-service';
 import { aborted, Progress } from './types';
@@ -152,6 +154,13 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
     const abi = [...apk.abis].sort().join('、');
     if (pages.length) report.engines.push('XML 布局');
     if (sources.length) report.engines.push('网页');
+    const portable = new Map<string, Awaited<ReturnType<typeof portableLayouts>>[number]>();
+    for (const layout of await portableLayouts(apk, report.limits, signal)) {
+      const id = 'portable:' + portable.size;
+      portable.set(id, layout);
+      if (!report.engines.includes(layout.engine)) report.engines.push(layout.engine);
+      pages.splice(portable.size - 1, 0, { id, label: layout.engine + ' 静态布局 · ' + layout.file + ' · ' + portable.size });
+    }
     const labels = new Map(analysis.manifestEntries.map(entry => [entry.name, table.resolve(entry.label).slice(0, 110)]));
     const caption = (name: string) => {
       const label = labels.get(name);
@@ -164,15 +173,17 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
       try {
         const { prepareCanvas } = await import('./canvas-page');
         canvas = await prepareCanvas(apk, table, analysis, layouts, signal);
+        if (canvas.partial) report.limits.push('DEX 总量超过当前解析预算，仅载入部分分卷，部分代码可能缺失。');
         const items = canvas.entries.map((entry, i) => {
           const id = entry.kind + ':' + (i === 0 ? 'main' : entry.type);
           interactive.set(id, entry);
-          return { id, label: (entry.kind === 'canvas' ? '交互画布' : '交互界面') + ' · ' + caption(entry.name) };
+          return { id, label: (entry.kind === 'canvas' ? '交互画布' : canvas?.compose ? 'Compose / Android' : '交互界面') + ' · ' + caption(entry.name) };
         });
         if (analysis.launcher && canvas.entries[0].name !== analysis.launcher) {
           report.limits.push('启动页未能加载，已列出其他兼容页面。');
         }
         if (analysis.internet) report.components.push('声明联网权限，可通过浏览器发出 HTTP 请求');
+        if (canvas.compose && !report.engines.includes('Jetpack Compose')) report.engines.push('Jetpack Compose');
         report.engines.push(...new Set(canvas.entries.map(e => e.kind === 'canvas' ? 'Canvas' : 'Android 控件')));
         pages.unshift(...items);
       } catch (error) {
@@ -195,11 +206,23 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
       if (deferred.size) report.components.push(`${deferred.size} 个入口可按需分析`);
     }
     if (analysis.activities.length > 512) report.limits.push('最多列出 512 个 Activity 入口。');
+    if (report.engines.includes('Flutter')) report.limits.push('可读取包内声明式 JSON 界面，不执行 Dart 原生代码。');
+    if (report.engines.includes('Unity')) report.limits.push('可读取独立 UXML 布局，不运行游戏场景和脚本。');
+    if (report.engines.includes('React Native')) report.limits.push('可提取 JavaScript 中的静态控件，不执行原生模块或 Hermes。');
     const info = (report.limits.length ? report.limits.join(' ') : '安装包内未找到可预览的网页、布局或可执行的 Activity。') +
       (abi ? ' 包含原生库：' + abi + '。' : '');
     const web = sources.flatMap(s => s.pages);
     if (preferWeb || !canvas && sources.length && rank(sources[0]) === 1) pages.unshift(...web);
     else pages.push(...web);
+    const launcher = app?.children.find(n => n.name === 'activity' && qualifiedName(pkg, n.attributes['android:name']) === meta.activity);
+    const launch = !canvas && !web.length && app && meta.activity
+      ? await launchWindow(apk, table, app, launcher, signal) : undefined;
+    if (launch) {
+      const item = { id: 'launch', label: 'Android 启动画面 · 静态预览' };
+      const engine = report.engines.some(e => ['Flutter', 'Unity', 'React Native', 'Jetpack Compose'].includes(e));
+      if (!portable.size && (engine || !layouts.size)) pages.unshift(item);
+      else pages.push(item);
+    }
     // Do not decode package artwork while an interactive entry is starting.
     const candidates = imageCandidates(apk);
     const icon = table.resolve(app?.attributes['android:icon'] ?? '');
@@ -249,7 +272,8 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
       const selected = target?.entries[0] ?? interactive.get(id);
       const runtime = target ?? canvas;
       const record = webPages.get(id);
-      const kind = selected?.kind ?? (record ? 'web' : id.startsWith('layout:') ? 'layout' : id === 'images' ? 'images' : 'info');
+      const external = portable.get(id);
+      const kind = selected?.kind ?? (record ? 'web' : external || id === 'launch' || id.startsWith('layout:') ? 'layout' : id === 'images' ? 'images' : 'info');
       const service = record && id === record.source.pages[0].id ? record.source.rail : undefined;
       const backend = record?.source.api;
       let detail = info, page = '';
@@ -257,6 +281,7 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
         if (selected) {
           detail = selected.kind === 'canvas'
             ? '按应用代码绘制画面。可点击、拖动和滚动，按 Esc 返回。'
+            : runtime?.compose ? '按 DEX 重建兼容的 Compose 界面和控件事件。按 Esc 返回上一页。'
             : '运行应用界面和已支持的控件事件。按 Esc 返回上一页。';
           page = runtime!.render(nonce, selected.type);
         } else if (record) {
@@ -274,11 +299,15 @@ export async function openLocalApk(file: string, fallbackName: string, progress:
             }
           }
           page = webBuilder!(record.file, files, nonce, service ? railSetup : backend ? apiSetup : undefined, parameters);
+        } else if (id === 'launch' && launch) {
+          detail = '根据应用主题和图标还原的 Android 启动画面，未进入应用。' + report.limits.join(' ');
+          page = launch(nonce);
         } else if (kind === 'layout') {
-          detail = '单独查看 XML 时仅呈现布局。可从左侧选择交互界面测试控件事件。';
-          page = buildApkLayout(layouts.get(id.slice(7))!, table, nonce, layouts, ref => {
+          detail = external ? external.engine + ' 静态布局，仅呈现包内可读取的界面结构和文字，未运行业务逻辑。'
+            : '单独查看 XML 时仅呈现布局。可从页面列表选择交互界面测试控件事件。';
+          page = buildApkLayout(external?.tree ?? layouts.get(id.slice(7))!, external ? { resolve: v => v } : table, nonce, layouts, ref => {
             if (!ref) return;
-            const name = bitmapPath(ref);
+            const name = external ? candidates.includes(ref) ? ref : undefined : bitmapPath(ref);
             if (!name) return;
             needed?.add(name);
             return images?.get(name);

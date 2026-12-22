@@ -8,6 +8,8 @@ import './apk-service.test';
 import './canvas.test';
 import './activity.test';
 import './components.test';
+import './portable.test';
+import './memory.test';
 import './rail-catalog.test';
 import './rail-bridge.test';
 import './local-editor.test';

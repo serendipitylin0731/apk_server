@@ -9,6 +9,7 @@ export interface ApkXmlNode {
 }
 export interface ApkResourceTable {
   resolve(value: string): string;
+  theme(ref: string): Record<string, string>;
   array(id: number): string[] | undefined;
   entries(): IterableIterator<[string, number]>;
   layouts(): { name: string; path: string }[];
@@ -193,6 +194,13 @@ interface Resource { value: string; score: number }
 export function parseApkResources(data?: Buffer): ApkResourceTable {
   const values = new Map<number, Resource>(), names = new Map<string, number>();
   const arrays = new Map<number, string[]>();
+  const styles = new Map<number, { parent: number; items: Map<number, string>; score: number }>();
+  const attrs = new Map<number, string>([
+    [0x01010054, 'windowBackground'], [0x01010564, 'windowSplashscreenContent'],
+    [0x0101062c, 'windowSplashScreenBackground'], [0x0101062d, 'windowSplashScreenAnimatedIcon'],
+    [0x0101062f, 'windowSplashScreenBrandingImage']
+  ]);
+  let styleItems = 0;
   let arrayItems = 0;
   const table: ApkResourceTable = { entries: () => names.entries(), resolve(original) {
     let value = original;
@@ -206,6 +214,21 @@ export function parseApkResources(data?: Buffer): ApkResourceTable {
       seen.add(id); value = entry.value;
     }
     return value;
+  }, theme(ref) {
+    const result: Record<string, string> = Object.create(null);
+    let id = /^@0x[\da-f]{8}$/i.test(ref) ? parseInt(ref.slice(1), 16) : names.get(ref.slice(1));
+    const seen = new Set<number>();
+    for (let depth = 0; id && !seen.has(id) && depth < 16; depth++) {
+      seen.add(id);
+      const style = styles.get(id);
+      if (!style) break;
+      for (const [key, v] of style.items) {
+        const name = attrs.get(key);
+        if (name && !Object.hasOwn(result, name)) result[name] = table.resolve(v);
+      }
+      id = style.parent;
+    }
+    return result;
   }, array(id) {
     return arrays.get(id)?.map(v => table.resolve(v));
   }, layouts() {
@@ -264,11 +287,30 @@ export function parseApkResources(data?: Buffer): ApkResourceTable {
         const entryFlags = data.readUInt16LE(entry + 2);
         let key: number, value: string;
         if (entryFlags & 1) {
-          if (typeName !== 'array') continue;
+          if (typeName !== 'array' && typeName !== 'style') continue;
           const size = data.readUInt16LE(entry);
           requireFormat(size >= 16 && entry + size <= type.end, '数组资源头');
           const length = data.readUInt32LE(entry + 12);
           requireFormat(entry + size + length * 12 <= type.end, '数组资源边界');
+          if (typeName === 'style') {
+            if (length > 512 || styleItems + length > 32768 || styles.size >= 4096 ||
+                (styles.get(resId)?.score ?? Infinity) <= score) continue;
+            const items = new Map<number, string>();
+            for (let i = 0; i < length; i++) {
+              const field = entry + size + i * 12, attr = data.readUInt32LE(field);
+              if (!attrs.has(attr) && (attr >>> 24) === 1) continue;
+              if (data.readUInt16LE(field + 4) !== 8) continue;
+              const v = scalar(data[field + 7], data.readUInt32LE(field + 8), strings);
+              if (v.length <= 512) { items.set(attr, v); chars += v.length; }
+            }
+            styleItems += length;
+            styles.set(resId, { parent: data.readUInt32LE(entry + 8), items, score });
+            const name = 'style/' + keys.get(data.readUInt32LE(entry + 4));
+            chars += name.length;
+            requireFormat(chars <= 4 * 1024 * 1024, '资源表展开超限');
+            names.set(name, resId);
+            continue;
+          }
           if (length > 512 || arrayItems + length > 16384) continue;
           const items: string[] = [];
           for (let i = 0; i < length; i++) {
@@ -290,6 +332,7 @@ export function parseApkResources(data?: Buffer): ApkResourceTable {
           value = scalar(data[v + 3], data.readUInt32LE(v + 4), strings);
         }
         const name = typeName + '/' + keys.get(key);
+        if (typeName === 'attr' && name.startsWith('attr/windowSplashScreen')) attrs.set(resId, name.slice(5));
         chars += name.length + value.length;
         requireFormat(values.size < 40_000 && chars <= 4 * 1024 * 1024, '资源表展开超限');
         values.set(resId, { value, score }); names.set(name, resId);

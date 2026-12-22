@@ -41,13 +41,13 @@ export class ApkArchive {
             if (abi) { archive.abis.add(abi); }
             if (/^(?:assets\/flutter_assets\/|lib\/[^/]+\/libflutter\.so$)/.test(name)) archive.markers.add('Flutter');
             if (/^(?:assets\/bin\/Data\/|lib\/[^/]+\/lib(?:unity|il2cpp)\.so$)/.test(name)) archive.markers.add('Unity');
-            if (/^(?:assets\/index\.android\.bundle|lib\/[^/]+\/lib(?:hermes|reactnative|reactnativejni)\.so)$/.test(name)) archive.markers.add('React Native');
+            if (/^(?:assets\/(?:.+\/)?[^/]+\.(?:bundle|jsbundle|hbc)|lib\/[^/]+\/lib(?:hermes|reactnative|reactnativejni)\.so)$/.test(name)) archive.markers.add('React Native');
             if (/^META-INF\/androidx\.compose\./.test(name)) archive.markers.add('Jetpack Compose');
             if (/^assets\/chaquopy\//.test(name)) archive.markers.add('Chaquopy');
             if (/^assets\/(?:www\/cordova\.js|capacitor\.config\.json)$/.test(name)) archive.markers.add('WebView');
             if (/^(?:AndroidManifest\.xml|resources\.arsc|assets\/chaquopy\/(?:app\.imy|requirements-common\.imy|build\.json))$/.test(name)
               || /(?:^|\/)bootstrap\/output_gtfs\.zip$/.test(name) || /\.pyc?$/.test(name) || /^classes(?:[2-9]|[1-9]\d{1,3})?\.dex$/.test(name)
-              || /^(?:assets|res)\/.+\.(?:tsv|txt|csv|json|properties|bin|dat|mp3|wav|ogg|m4a|aac|avif|bmp)$/i.test(name)
+              || /^(?:assets|res)\/.+\.(?:tsv|txt|csv|json|properties|bin|dat|mp3|wav|ogg|m4a|aac|avif|bmp|uxml|bundle|jsbundle|hbc)$/i.test(name)
               || /\.(?:xml|html?|css|js|mjs|json|csv|txt|tsv|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf)$/i.test(name)) {
               if (archive.files.has(name)) { finish(new Error('安装包包含重复的资源路径。')); return; }
               archive.files.set(name, item);

@@ -6,7 +6,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { openLocalApk } from '../src/local-apk';
 import { installRailBridge, RailBridge, type RailRequest } from '../src/rail-bridge';
-import { checkServiceMemory } from '../src/python-service';
 import { downloadRail, downloadTimetable, timetableUrl } from '../src/rail-network';
 import { mockHttp, type HttpFixture, zip } from './helpers';
 
@@ -47,15 +46,6 @@ test('compatible API, version and service entry work across package IDs without 
     assert.deepEqual(app.requirements, requirements);
     assert.ok(app.timetable);
   } else { assert.ok(app && 'unavailable' in app); }
-});
-
-test('startup checks available memory and never treats free swap as available RAM', () => {
-  assert.throws(() => checkServiceMemory('MemFree: 8192000 kB\nSwapFree: 8192000 kB'), /512 MiB/);
-  assert.throws(() => checkServiceMemory('MemAvailable: 524287 kB\nSwapFree: 8192000 kB'), /512 MiB/);
-  assert.doesNotThrow(() => checkServiceMemory('MemAvailable:    524288 kB\nSwapFree: 0 kB'));
-  assert.throws(() => checkServiceMemory(NaN), /512 MiB/);
-  assert.throws(() => checkServiceMemory(512 * 1024 ** 2 - 1), /512 MiB/);
-  assert.doesNotThrow(() => checkServiceMemory(512 * 1024 ** 2));
 });
 
 test('the port forwards the real estimate, job and stop requests, preserving headers, errors and ordering', async t => {

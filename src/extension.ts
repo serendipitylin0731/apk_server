@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { ApkCache } from './cache';
+import { monitorMemory, requireMemory } from './memory';
 import type { LocalApk, PageDocument } from './local-apk';
 import { aborted, CacheEntry, cancelled, isCancelled, message, Mode, Progress, Source } from './types';
 import { webviewHtml } from './webview';
@@ -61,6 +62,7 @@ class Preview implements vscode.Disposable {
   private serviceCleanup = Promise.resolve();
   private queue = Promise.resolve();
   private idleCleanup?: NodeJS.Timeout;
+  private unwatch?: () => void;
   private generation = 0;
 
   constructor(private readonly context: vscode.ExtensionContext, private readonly output: vscode.OutputChannel) {}
@@ -74,8 +76,23 @@ class Preview implements vscode.Disposable {
   }
 
   private clearDocument(): void {
+    this.unwatch?.();
+    this.unwatch = undefined;
     this.stopService();
     this.rendered = undefined;
+  }
+
+  private watchMemory(): void {
+    this.unwatch = monitorMemory(reason => {
+      this.abort?.abort(new Error(reason));
+      this.clearDocument();
+      this.loaded = undefined;
+      void this.report(new Error(reason));
+    }, bytes => {
+      if (this.rendered?.canvas && this.service) {
+        void this.panel?.webview.postMessage({ type: 'canvasMemory', serviceId: this.service.id, bytes });
+      }
+    });
   }
 
   bind(panel: vscode.WebviewPanel, source: Source): void {
@@ -176,6 +193,8 @@ class Preview implements vscode.Disposable {
         if (typeof id !== 'string' || !previous.pages.some(page => page.id === id)) { return; }
         this.enqueue(async () => {
           if (this.loaded !== local || !this.rendered) { return; }
+          await requireMemory();
+          if (this.loaded !== local || !this.rendered || this.panel !== panel) return;
           const name = previous.pages.find(page => page.id === id)?.deferred;
           const next = name ? await local.apk.activity(name, this.nonce) : await this.render(local, id);
           if (this.loaded !== local || !this.rendered || this.panel !== panel) return;
@@ -246,7 +265,12 @@ class Preview implements vscode.Disposable {
         try {
           await this.serviceCleanup;
           aborted(controller.signal);
+          await requireMemory();
+          aborted(controller.signal);
+          this.watchMemory();
           const entry = await cache.get(source, progress, controller.signal, force);
+          aborted(controller.signal);
+          await requireMemory();
           aborted(controller.signal);
           if (!this.loaded || this.loaded.sha256 !== entry.sha256) {
             this.loaded = undefined;
@@ -257,11 +281,15 @@ class Preview implements vscode.Disposable {
           } else {
             this.loaded.id = entry.id;
           }
-          this.rendered = await this.render(this.loaded, this.loaded.apk.initial, controller.signal);
+          const page = await this.render(this.loaded, this.loaded.apk.initial, controller.signal);
+          await requireMemory(page.page.length * 4);
+          aborted(controller.signal);
+          this.rendered = page;
         } finally { subscription.dispose(); }
       });
     } finally {
       this.busy = false; this.abort = undefined;
+      if (!this.rendered) { this.clearDocument(); this.loaded = undefined; }
       if (this.panel === panel) {
         this.history = await cache.list();
         await this.state(); await this.document(force);

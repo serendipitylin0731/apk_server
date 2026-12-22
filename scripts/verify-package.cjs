@@ -11,8 +11,8 @@ const { supported } = require('./build-runtime.cjs');
 const extensionModules = ['extension', 'local-apk', 'app-inspection', 'apk-service', 'apk-modules', 'apk-web-runtime', 'apk-archive', 'apk-layout', 'apk-resources', 'apk-web',
   'canvas-dex', 'canvas-compiler', 'canvas-page', 'canvas-resources', 'canvas-drawable', 'canvas-bridge', 'canvas-runtime', 'canvas-java', 'canvas-io',
   'canvas-network', 'canvas-navigation', 'canvas-activity', 'canvas-fragments', 'canvas-widgets', 'canvas-recycler', 'canvas-layout', 'canvas-android',
-  'apk-images', 'canvas-bitmap', 'canvas-graphics', 'canvas-screen', 'canvas-audio', 'canvas-database', 'canvas-dialog', 'canvas-storage',
-  'rail-bridge', 'rail-catalog', 'rail-network', 'python-service', 'cache', 'io', 'types', 'webview', 'zip'];
+  'apk-images', 'apk-portable', 'apk-react', 'apk-launch', 'canvas-compose', 'canvas-bitmap', 'canvas-graphics', 'canvas-screen', 'canvas-audio', 'canvas-database', 'canvas-dialog', 'canvas-storage',
+  'rail-bridge', 'rail-catalog', 'rail-network', 'python-service', 'memory', 'cache', 'io', 'types', 'webview', 'zip'];
 const mediaFiles = ['media/preview.js', 'media/preview.css', 'media/icon.png'];
 const runtimeDependencies = ['@xmldom/xmldom', 'acorn', 'parse5', 'yauzl'];
 const required = ['extension.vsixmanifest', '[Content_Types].xml', 'extension/package.json', 'extension/readme.md',
@@ -90,6 +90,8 @@ async function verifyPython(directory, standalone) {
       options.stdio = ['ignore', 'pipe', 'pipe', guard.fd];
       options.env = { LD_PRELOAD: '/proc/self/fd/3', LC_ALL: 'C.UTF-8', TMPDIR: directory, MALLOC_ARENA_MAX: '2' };
     }
+    const memory = await standalone('./memory').requireMemory();
+    options.env = { ...(options.env ?? process.env), APK_PREVIEW_MEMORY_BYTES: String(memory) };
     const run = (...args) => JSON.parse(execFileSync(binary, ['-I', '-S', '-B', '-u', '-X', 'utf8', ...args], options));
     const selfTest = run(path.join(runtime, windows ? 'windows/win_sandbox.py' : 'worker.py'), '--check');
     if (selfTest.type !== 'isolated' || !selfTest.python.startsWith('3.13.')) throw new Error('内置 Python 隔离自检失败。');

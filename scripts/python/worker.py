@@ -55,8 +55,11 @@ def isolate():
         except Exception:
             raise RuntimeError("isolation windows") from None
         return
+    budget = int(os.environ.pop("APK_PREVIEW_MEMORY_BYTES"))
+    if budget <= 0:
+        raise RuntimeError("isolation memory budget")
     for kind, limit in (
-        (resource.RLIMIT_AS, 224 * MiB), (resource.RLIMIT_FSIZE, 24 * MiB),
+        (resource.RLIMIT_AS, budget), (resource.RLIMIT_FSIZE, 24 * MiB),
         (resource.RLIMIT_NOFILE, 64), (resource.RLIMIT_CPU, 180), (resource.RLIMIT_CORE, 0),
     ):
         resource.setrlimit(kind, (limit, limit))

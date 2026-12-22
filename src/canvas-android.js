@@ -47,6 +47,14 @@ module.exports = function android(env) {
       }
     });
   api('SystemClock', () => BigInt(Math.floor(performance.now())));
+  api('SensorManager', (o, name, a, m, type) => {
+    if (name === 'getDefaultSensor' || name === 'registerListener') {
+      env.warn('本地预览不提供设备传感器，应用将收到不可用状态。');
+      return 0;
+    }
+    if (name === 'getSensorList') return { items: [] };
+    if (name !== 'unregisterListener') unsupported(type, name);
+  });
   api('Log', () => 0);
   // Android's sparse arrays expose keys in numeric order even if inserted
   // out of order. Use the same insertion point for lookups and append.

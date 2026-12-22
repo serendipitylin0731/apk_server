@@ -43,7 +43,7 @@ function displayText(value: string): string {
   return escape(value.length > 2048 ? value.slice(0, 2048) + '…' : value);
 }
 
-function staticPage(nonce: string, markup: string, css = '') {
+export function staticPage(nonce: string, markup: string, css = '') {
   if (!/^[a-zA-Z0-9+/_=-]{1,128}$/.test(nonce)) throw new Error('预览样式验证失败');
   return '<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'nonce-' + nonce + '\'; base-uri \'none\'; form-action \'none\'">'
@@ -56,10 +56,11 @@ export function buildImagePage(images: ReadonlyMap<string, string>, nonce: strin
   return staticPage(nonce, '<main class="gallery"><h1>包内图片 · 静态预览</h1>' + cards.join('') + '</main>');
 }
 
-export function buildApkLayout(bytes: Buffer, table: Pick<ApkResourceTable, 'resolve'>, nonce: string,
+export function buildApkLayout(bytes: Buffer | ApkXmlNode, table: Pick<ApkResourceTable, 'resolve'>, nonce: string,
   layouts?: ReadonlyMap<string, Buffer>, image?: (name: string) => string | undefined): string {
-  const root = parseApkXml(bytes), markup: string[] = [], rules: string[] = [];
-  const parsed = new Map<Buffer, ApkXmlNode>([[bytes, root]]), active = new Set([bytes]);
+  const root = Buffer.isBuffer(bytes) ? parseApkXml(bytes) : bytes, markup: string[] = [], rules: string[] = [];
+  const parsed = new Map<Buffer, ApkXmlNode>(), active = new Set<Buffer>();
+  if (Buffer.isBuffer(bytes)) { parsed.set(bytes, root); active.add(bytes); }
   let imageBytes = 0;
   let nodes = 0, length = 0;
   function append(target: string[], value: string): void {
@@ -101,6 +102,26 @@ export function buildApkLayout(bytes: Buffer, table: Pick<ApkResourceTable, 'res
     if (textStyle.some(v => ['bold', '1', '3'].includes(v))) style('font-weight', 'bold');
     if (textStyle.some(v => ['italic', '2', '3'].includes(v))) style('font-style', 'italic');
     const gravity = attr('gravity');
+    if (!Buffer.isBuffer(bytes)) {
+      const widget = attr('widget');
+      if (widget.endsWith('button')) {
+        const plain = ['textbutton', 'outlinedbutton', 'iconbutton'].includes(widget);
+        style('background-color', color(attr('background')) || (plain ? 'transparent' : '#ede9fb'));
+        style('border', widget === 'outlinedbutton' ? '1px solid #777' : 'none');
+        style('border-radius', '24px'); style('padding', '12px 24px');
+        style('box-shadow', widget === 'elevatedbutton' ? '0 1px 4px #0003' : '');
+        if (widget === 'floatingactionbutton') {
+          style('position', 'fixed'); style('right', '16px'); style('bottom', '16px');
+        }
+      }
+      if (widget === 'appbar') style('min-height', '56px');
+      if (widget === 'column' && attr('layout_weight')) style('width', '100%');
+      const align = (v: string) => ['center', 'flex-start', 'flex-end', 'space-between', 'space-evenly', 'space-around', 'stretch'].includes(v) ? v : '';
+      style('justify-content', align(attr('mainAxis')));
+      style('align-items', align(attr('crossAxis')));
+      style('border-radius', size(attr('radius')));
+      style('gap', size(attr('gap')));
+    }
     if (/\bcenter(?:_horizontal)?\b/.test(gravity) || ['1', '17', '0x11'].includes(gravity)) style('text-align', 'center');
     if (/\b(?:end|right)\b/.test(gravity) || gravity === '5') style('text-align', 'right');
     const weight = attr('layout_weight');
@@ -135,6 +156,8 @@ export function buildApkLayout(bytes: Buffer, table: Pick<ApkResourceTable, 'res
       tag = 'span'; kind = 'text'; content = text;
     } else if (/ProgressBar$/.test(name)) {
       tag = 'progress';
+      if (/^\d{1,3}$/.test(attr('progress'))) extra = ' value="' + Math.min(100, Number(attr('progress'))) + '" max="100"';
+      if (text) append(markup, '<span class="text">' + text + '</span>');
     } else if (/SeekBar$/.test(name)) {
       tag = 'input'; extra = ' type="range"' + disabled;
     } else if (name.endsWith('ScrollView')) {

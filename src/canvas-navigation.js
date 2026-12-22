@@ -6,6 +6,7 @@ module.exports = function navigation(env) {
   let active;
   env.level = 0;
   env.childVisible = visible => active?.port.postMessage({ visible });
+  env.childMemory = memory => active?.port.postMessage({ memory });
   env.navigate = async (name, intent, result) => {
     if (active) return;
     if (env.level >= 2) { env.note('已达到嵌套页面上限，请从页面列表单独打开。'); return; }
