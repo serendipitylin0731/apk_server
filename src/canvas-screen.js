@@ -24,8 +24,10 @@ module.exports = function screen(env) {
     cancelAnimationFrame(animation);
     queue.length = 0;
     env.cancelPosts(); env.stopNetwork();
-    const detail = String(reason?.message || reason?.javaType || '接口不受支持').slice(0, 160);
-    port?.postMessage({ type: 'diagnostic', message: detail, stopped: true });
+    const { operation, exception } = env.failureInfo(reason);
+    const message = String(reason?.message || reason?.javaType || '接口不受支持');
+    const detail = (operation && !message.includes(operation) ? operation + ' · ' + message : message).slice(0, 160);
+    port?.postMessage({ type: 'diagnostic', message: detail, stopped: true, operation, exception, ready });
     port?.close();
     env.stopAudio();
     note.hidden = false;

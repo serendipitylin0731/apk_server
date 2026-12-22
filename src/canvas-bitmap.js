@@ -39,8 +39,56 @@ module.exports = function bitmap(env) {
     } catch { return 0; }
   }
   env.decodeImage = decode;
+  function checkRegion(b, x, y, w, h) {
+    if (!b?.image) throw env.error('NullPointerException', 'Bitmap 缺少源位图');
+    if (!valid(w, h) || !Number.isInteger(x) || !Number.isInteger(y) ||
+        x < 0 || y < 0 || x + w > b.width || y + h > b.height) {
+      throw env.error('IllegalArgumentException', 'Bitmap 取图区域超出源图边界或尺寸无效');
+    }
+  }
+  function subset(source, left = 0, top = 0, width = source?.width, height = source?.height, matrix) {
+    checkRegion(source, left, top, width, height);
+    if (source.recycled) throw env.error('IllegalArgumentException', 'Bitmap 已被回收');
+    if (matrix) unsupported('Bitmap', 'createBitmap(Matrix)');
+    // Copy only the requested pixels. The caller can recycle or draw into
+    // the original atlas immediately after taking this snapshot.
+    const node = canvas(width, height);
+    node.getContext('2d').drawImage(source.image, left, top, width, height, 0, 0, width, height);
+    return wrap(node);
+  }
+  function checkRows(colors, offset, stride, width, height) {
+    if (!colors) throw env.error('NullPointerException', 'Bitmap 缺少像素数组');
+    if (!valid(width, height) || !Number.isInteger(stride) || Math.abs(stride) < width) {
+      throw env.error('IllegalArgumentException', 'Bitmap 像素数组的尺寸或行跨度无效');
+    }
+    const last = offset + (height - 1) * stride;
+    if (!Number.isInteger(offset) || !Number.isInteger(colors.length) ||
+        Math.min(offset, last) < 0 || Math.max(offset, last) + width > colors.length) {
+      throw env.error('ArrayIndexOutOfBoundsException', 'Bitmap 像素区域超出数组范围');
+    }
+  }
+  function fromColors(colors, offset, stride, width, height) {
+    checkRows(colors, offset, stride, width, height);
+    const node = canvas(width, height), ctx = node.getContext('2d');
+    allocate(width * height * 4);
+    const image = ctx.createImageData(width, height);
+    for (let row = 0, pos = 0; row < height; row++, offset += stride) {
+      for (let col = 0; col < width; col++, pos += 4) {
+        const value = colors[offset + col];
+        image.data[pos] = value >> 16 & 255;
+        image.data[pos + 1] = value >> 8 & 255;
+        image.data[pos + 2] = value & 255;
+        image.data[pos + 3] = value >>> 24;
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+    return wrap(node);
+  }
   function pixels(b, dest, start, stride, x, y, w, h) {
-    if (!valid(w, h) || x < 0 || y < 0 || x + w > b.width || y + h > b.height) throw env.error('IllegalArgumentException');
+    if (b.recycled) throw env.error('IllegalStateException', 'Bitmap 已被回收');
+    if (w === 0 || h === 0) return;
+    checkRegion(b, x, y, w, h);
+    checkRows(dest, start, stride, w, h);
     const rgba = context(b).getImageData(x, y, w, h).data;
     for (let row = 0, pos = 0; row < h; row++, start += stride) {
       for (let col = 0; col < w; col++, pos += 4) {
@@ -65,18 +113,16 @@ module.exports = function bitmap(env) {
       }
       case 'getPixels': return pixels(o, ...a);
       case 'createBitmap': {
-        if (typeof x === 'number') return wrap(canvas(x, y));
-        const node = canvas(y, z), ctx = node.getContext('2d');
-        const image = ctx.createImageData(y, z);
-        for (let i = 0; i < y * z; i++) {
-          const value = x[i];
-          image.data[i * 4] = value >> 16 & 255;
-          image.data[i * 4 + 1] = value >> 8 & 255;
-          image.data[i * 4 + 2] = value & 255;
-          image.data[i * 4 + 3] = value >>> 24;
+        // Android overloads accept either a source bitmap, ARGB data or
+        // dimensions. The DEX descriptor distinguishes a null reference from 0.
+        const start = m.args[0] === 'Landroid/util/DisplayMetrics;' ? 1 : 0;
+        const args = start ? a.slice(1) : a;
+        switch (m.args[start]) {
+          case 'Landroid/graphics/Bitmap;': return subset(...args);
+          case '[I': return args.length === 4 ? fromColors(args[0], 0, args[1], args[1], args[2]) : fromColors(...args);
+          case 'I': return wrap(canvas(args[0], args[1]));
+          default: unsupported(type, name);
         }
-        ctx.putImageData(image, 0, 0);
-        return wrap(node);
       }
       case 'createScaledBitmap': {
         if (x.width === y && x.height === z) return x;
@@ -84,7 +130,10 @@ module.exports = function bitmap(env) {
         node.getContext('2d').drawImage(x.image, 0, 0, y, z);
         return wrap(node);
       }
+      case 'isRecycled': return !!o.recycled;
       case 'recycle':
+        if (o.recycled) return;
+        o.recycled = true;
         if (o.image instanceof ImageBitmap) o.image.close();
         else o.image.width = 0;
         return;

@@ -56,7 +56,7 @@ class Preview implements vscode.Disposable {
   private busy = false;
   private error?: string;
   private abort?: AbortController;
-  private service?: { id: number; bridge: RailBridge | ApiBridge | CanvasBridge; searching: boolean };
+  private service?: { id: number; bridge: RailBridge | ApiBridge | CanvasBridge; searching: boolean; failureLogged?: boolean };
   private serviceSequence = 0;
   private lastNotification = 0;
   private serviceCleanup = Promise.resolve();
@@ -132,6 +132,18 @@ class Preview implements vscode.Disposable {
   private async handle(data: Record<string, unknown>): Promise<void> {
     switch (data.command) {
       case 'ready': await this.state(); await this.document(); break;
+      case 'canvasFailure': {
+        const service = this.service;
+        if (!service || service.id !== data.serviceId || !this.rendered?.canvas || service.failureLogged) return;
+        // Do not copy arbitrary exception text, resource names or arguments
+        // from the APK into the VS Code output channel.
+        const op = typeof data.operation === 'string' && /^[\w$]{1,60}\.(?:[\w$-]{1,80}|<init>)$/.test(data.operation)
+          ? data.operation : '';
+        const kind = typeof data.exception === 'string' && /^[\w$]{1,64}$/.test(data.exception) ? data.exception : '';
+        service.failureLogged = true;
+        this.output.appendLine([data.ready === true ? '交互预览停止' : '首屏加载失败', op, kind].filter(Boolean).join(' · '));
+        break;
+      }
       case 'backgroundSearch': {
         const service = this.service;
         if (!service || data.serviceId !== service.id || !vscode.workspace.isTrusted) { return; }

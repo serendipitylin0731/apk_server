@@ -210,6 +210,15 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     if (entry?.site.name === name && entry.site.arity === count) return entry.apply;
   }
   const native = methods.map(m => base[m.owner]);
+  // Remember only the innermost failing API. Preserve the thrown object so
+  // the app's own DEX exception handlers still see the original Java type.
+  const failures = new WeakMap();
+  function failed(id, reason) {
+    if (reason instanceof Error && !failures.has(reason)) {
+      failures.set(reason, native[id] + '.' + methods[id].name);
+    }
+    throw reason;
+  }
   function invoke(id, mode, ...values) {
     const method = methods[id], isStatic = mode === 3;
     if (isStatic) init(method.owner);
@@ -220,20 +229,22 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
       if (found !== undefined) return code[found](...values);
     }
     if (code[id]) return code[id](...values);
-    if (method.native) throw new MissingApi('需要原生库实现 ' + classes[method.owner] + '.' + method.name);
+    if (method.native) failed(id, new MissingApi('需要原生库实现 ' + classes[method.owner] + '.' + method.name));
     if (mode === 1 && parents[method.owner] >= 0) {
       const inherited = find(method.owner, signatures[id]);
       if (inherited !== undefined) return code[inherited](...values);
     }
     const self = isStatic ? null : values.shift();
-    if (self === 0) throw error('NullPointerException', method.name);
+    if (self === 0) failed(id, error('NullPointerException', method.name));
     const owner = native[id], descriptor = types[roots[method.owner]];
     const api = libraries.get(descriptor) ?? (descriptor.startsWith('Landroidx/compose/') ? env.compose : libraries.get(owner));
-    if (!api) throw new MissingApi('未适配的接口 ' + owner + '.' + method.name);
+    if (!api) failed(id, new MissingApi('未适配的接口 ' + owner + '.' + method.name));
     for (let i = 0; i < values.length; i++) values[i] = fromBits(method.args[i], values[i]);
-    const result = api(self, method.name, values, method, owner);
+    let result;
+    try { result = api(self, method.name, values, method, owner); }
+    catch (e) { failed(id, e); }
     if (result instanceof Promise) {
-      return result.then(value => { since = performance.now(); return toBits(method.result, value); });
+      return result.then(value => { since = performance.now(); return toBits(method.result, value); }, e => failed(id, e));
     }
     return toBits(method.result, result);
   }
@@ -292,6 +303,9 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     api(names, fn) { for (const name of names.split(' ')) libraries.set(name, fn); },
     unsupported(type, name) { throw new MissingApi('暂不支持接口 ' + type + '.' + name); },
     missingApi(e) { return e instanceof MissingApi; },
+    failureInfo(e) {
+      return { operation: failures.get(e), exception: e?.javaType || (e instanceof MissingApi ? 'MissingApi' : e?.name) };
+    },
     // Only an adapter gap may be isolated at a UI callback boundary.
     // Resource limits, invalid code and application exceptions remain fatal.
     async withView(fn, context) {

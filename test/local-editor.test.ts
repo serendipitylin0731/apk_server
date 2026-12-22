@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import type * as vscode from 'vscode';
 import type { LocalState } from '../src/local-apk';
 import { zip } from './helpers';
+import { draw } from './ui-fixture';
 
 interface State { type: 'state'; engine: string; ready: boolean; mode: string; local?: LocalState; source?: {name: string}; error?: string }
 interface Document { type: 'localDocument'; page: string; scripts: boolean; serviceId?: number }
@@ -41,7 +42,10 @@ test('custom editor starts scripts on load and APK changes, preserves orientatio
   }));
 
   const messages: Message[] = [];
-  const dialogFiles = [second, rail, native];
+  const output: string[] = [];
+  const canvas = file(path.join(root, 'drawing.apk'));
+  await fs.writeFile(canvas.fsPath, draw());
+  const dialogFiles = [second, rail, native, canvas];
   const disposable = { dispose() {} };
   let provider!: vscode.CustomReadonlyEditorProvider;
   let receive!: (data: Record<string, unknown>) => void;
@@ -61,7 +65,7 @@ test('custom editor starts scripts on load and APK changes, preserves orientatio
       getWorkspaceFolder: () => ({ uri: file(root) }), getConfiguration: () => ({ get: (_key: string, fallback?: unknown) => fallback }) },
     commands: { registerCommand: () => disposable },
     window: {
-      createOutputChannel: () => ({ ...disposable, appendLine() {} }),
+      createOutputChannel: () => ({ ...disposable, appendLine(line: string) { output.push(line); } }),
       registerCustomEditorProvider: (_view: string, editor: typeof provider) => { provider = editor; return disposable; },
       showOpenDialog: async (options: {canSelectFolders?: boolean}) => { assert.ok(!options.canSelectFolders); return [dialogFiles.shift()!]; },
       withProgress: (_options: unknown, run: (progress: unknown, token: unknown) => Promise<void>) =>
@@ -174,6 +178,15 @@ test('custom editor starts scripts on load and APK changes, preserves orientatio
     assert.equal(info.local?.packageName, 'example.local');
     assert.equal(info.local?.title, 'Native');
     assert.match(info.local!.detail, /arm64-v8a/);
+    const drawing = await next('localDocument', d => !!d.serviceId, { command: 'choose' });
+    const report = { command: 'canvasFailure', serviceId: drawing.serviceId, ready: false,
+      operation: 'Bitmap.createBitmap', exception: 'IllegalArgumentException', message: 'private payload' };
+    receive({ ...report, serviceId: back.serviceId });
+    receive(report); receive(report);
+    assert.deepEqual(output, ['首屏加载失败 · Bitmap.createBitmap · IllegalArgumentException']);
+    const fresh = await next('localDocument', d => !!d.serviceId && d.serviceId !== drawing.serviceId, { command: 'load' });
+    receive({ ...report, serviceId: fresh.serviceId, ready: true, operation: 'url?secret=123', exception: 'Error\nprivate' });
+    assert.deepEqual(output.slice(1), ['交互预览停止']);
     assert.deepEqual(dialogFiles, []);
     assert.equal(androidLoads, 0);
   } finally {

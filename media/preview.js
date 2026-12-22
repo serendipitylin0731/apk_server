@@ -154,6 +154,8 @@
         if (data.canvas) {
           if (event.data.type === 'diagnostic' && typeof event.data.message === 'string') {
             if (event.data.stopped === true) {
+              const { operation, exception, ready } = event.data;
+              send('canvasFailure', { serviceId: session.id, operation, exception, ready });
               const layout = pages.find(p => p.id.startsWith('layout:') || p.id.startsWith('portable:'));
               const alternative = layout ?? pages.find(p => p.id === 'images');
               if (alternative) {
