@@ -122,7 +122,7 @@ module.exports = function screen(env) {
         env.reset();
         await queue.shift().fn();
       }
-    } catch (e) { fatal(e); } finally { active = false; }
+    } catch (e) { fatal(e); } finally { env.releasePixels(); active = false; }
   }
   env.enqueue = (fn, kind) => {
     if (stopped) return;

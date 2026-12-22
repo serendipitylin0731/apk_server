@@ -31,6 +31,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
   };
   let operations, bytes, since, ceiling, scratch, transfers, budget, batches;
   function reset() {
+    releasePixels();
     operations = bytes = scratch = transfers = 0;
     ceiling = Infinity; budget = undefined; batches = 1;
     since = performance.now();
@@ -66,7 +67,8 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     // an explicit host measurement can grant another slice of this event's
     // initial allowance. Never reset instruction counters between batches.
     const free = ceiling - bytes - scratch;
-    if (bytes && batches < slices && ceiling < budget && (n > free || (bytes >= free && 4 * n > free))) {
+    const needed = 4 - spare.filter(buffer => buffer.byteLength >= n).length;
+    if (bytes && batches < slices && ceiling < budget && (n > free || (bytes >= free && needed * n > free))) {
       const prior = data.memory;
       const fresh = await env.request('memory').catch(() => 0);
       if (!Number.isSafeInteger(fresh) || fresh <= 0) memoryLimit();
@@ -113,9 +115,43 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     if (!Array.isArray(obj) && !ArrayBuffer.isView(obj)) throw error('NullPointerException');
     return obj.length;
   };
+  // Synchronous pixel transforms commonly use a source and work array.
+  // Reuse only private backing stores, never an array the app could keep.
+  // Each new store is fully charged and all spares expire after this event.
+  const spare = [], local = new WeakSet();
+  let frame;
+  function releasePixels() { spare.length = 0; }
+  function retain(v) { if (typeof v === 'object') local.delete(v); }
+  function transform(fn) {
+    return (...args) => {
+      const caller = frame;
+      frame = [];
+      try {
+        const result = fn(...args);
+        if (!(result instanceof Promise)) {
+          for (const array of frame) {
+            if (!local.delete(array) || array === result) continue;
+            spare.push(array.buffer);
+            spare.sort((a, b) => a.byteLength - b.byteLength);
+            if (spare.length > 2) spare.shift();
+          }
+        }
+        return result;
+      } finally { frame = caller; }
+    };
+  }
+  function pixels(n) {
+    const size = n * Int32Array.BYTES_PER_ELEMENT;
+    const match = spare.findIndex(buffer => buffer.byteLength >= size);
+    if (match < 0) allocate(size);
+    const array = match < 0 ? new Int32Array(n) : new Int32Array(spare.splice(match, 1)[0], 0, n).fill(0);
+    frame.push(array); local.add(array);
+    return array;
+  }
   function arr(type, n, items) {
     bounded(n, 1048576);
     const kind = types[type][1];
+    if (frame && frame.length < 2 && kind === 'I' && n && !items) return pixels(n);
     const storage = '[L'.includes(kind) ? null : 'JD'.includes(kind) ? BigInt64Array :
       'BZ'.includes(kind) ? Uint8Array : kind === 'C' ? Uint16Array : kind === 'S' ? Int16Array : Int32Array;
     allocate((storage?.BYTES_PER_ELEMENT ?? 8) * n);
@@ -125,6 +161,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
   }
   function fill(array, items) {
     if (items.length > lengthOf(array)) throw error('ArrayIndexOutOfBoundsException');
+    if (frame && Array.isArray(array)) items.forEach(retain);
     for (let i = 0; i < items.length; i++) array[i] = items[i];
   }
   function index(array, i) {
@@ -135,7 +172,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     const v = array[index(array, i)];
     return op === 0x48 ? v << 24 >> 24 : v;
   }
-  function setAt(array, i, v) { array[index(array, i)] = v; }
+  function setAt(array, i, v) { if (frame && Array.isArray(array)) retain(v); array[index(array, i)] = v; }
 
   function init(t) {
     if (t < 0 || initialized.has(t)) return;
@@ -168,7 +205,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     if (field.name === 'TRUE' || field.name === 'FALSE') return { integer: Number(field.name === 'TRUE') };
     return field.name;
   }
-  function store(i, v) { init(fields[i].owner); statics.set(i, v); }
+  function store(i, v) { retain(v); init(fields[i].owner); statics.set(i, v); }
   const exposed = new Set(['ascent', 'descent', 'left', 'right', 'bottom', 'top', 'density',
     'width', 'height', 'weight', 'name', 'activityInfo', 'applicationInfo', 'packageName', 'itemView', 'topMargin', 'bottomMargin', 'leftMargin', 'rightMargin', 'gravity',
     'scaledDensity', 'densityDpi', 'widthPixels', 'heightPixels', 'orientation', 'screenWidthDp', 'screenHeightDp',
@@ -182,6 +219,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
   }
   function set(o, i, value) {
     if (!o) throw error('NullPointerException');
+    retain(value);
     const field = fields[i];
     if (parents[field.owner] >= 0) { o.fields[i] = value; return; }
     if (!exposed.has(field.name)) fail('无法写入 Android 属性');
@@ -211,6 +249,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
   }
   const closures = new WeakMap();
   function dynamic(index, args) {
+    if (frame) args.forEach(retain);
     const site = data.dynamic[index];
     if (site.op === 'concat') {
       let n = 0, k = 0, length = 0;
@@ -275,6 +314,10 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
     const self = isStatic ? null : values.shift();
     if (self === 0) failed(id, error('NullPointerException', method.name));
     const owner = native[id], descriptor = types[roots[method.owner]];
+    if (frame && !(descriptor === 'Landroid/graphics/Bitmap;' &&
+        (method.name === 'getPixels' || method.name === 'createBitmap'))) {
+      retain(self); values.forEach(retain);
+    }
     const api = libraries.get(descriptor) ?? (descriptor.startsWith('Landroidx/compose/') ? env.compose : libraries.get(owner));
     if (!api) failed(id, new MissingApi('未适配的接口 ' + owner + '.' + method.name));
     for (let i = 0; i < values.length; i++) values[i] = fromBits(method.args[i], values[i]);
@@ -288,6 +331,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
   }
   const code = link({ F, Fb, D, Db, str, make, arr, fill, clazz, checkCast, isA, dynamic, invoke, get, set,
     load, store, getAt, setAt, lengthOf, cmp, divide, cast, tick, trap, fail });
+  for (const id of data.pixelMethods ?? []) code[id] = transform(code[id]);
   for (const key of Object.keys(code)) table[methods[key].owner].set(signatures[key], Number(key));
   for (const [id, value] of data.initial) statics.set(id, 'JD'.includes(fields[id].type) ? BigInt(value) : value);
   function callback(o, name, count) {
@@ -334,7 +378,7 @@ module.exports = function launchCanvas(data, link, install, activityType, dimens
       }
     },
     base, floatBits: Fb, doubleBits: Db, double: D,
-    data, activityType, dimensions, classes, float: F, make, get, set, load, call, error, fail, bounded, allocate, allocateImage, tick, reset,
+    data, activityType, dimensions, classes, float: F, make, get, set, load, call, error, fail, bounded, allocate, allocateImage, tick, reset, releasePixels,
     alias(names, type) {
       for (const name of names.split(' ')) libraries.set(name, (...a) => libraries.get(type)(...a));
     },

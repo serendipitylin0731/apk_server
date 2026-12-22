@@ -70,7 +70,7 @@ function translate(dex: CanvasDex, body: MethodBody, budget: Budget) {
   const int = (i: number) => (at(i + 1) << 16) | at(i);
   const short = (n: number) => n << 16 >> 16;
   const byte = (n: number) => n << 24 >> 24;
-  let branches = false;
+  let branches = false, intArrays = false;
   const branch = (from: number, to: number) => {
     branches = true;
     labels.add(to);
@@ -135,7 +135,11 @@ function translate(dex: CanvasDex, body: MethodBody, budget: Budget) {
     else if (op === 32) { const t = ref('type', word()); ensure(types[t]); s = put(a, `+isA(${register(b)},${t})`); }
     else if (op === 33) { s = put(a, `lengthOf(${register(b)})`); }
     else if (op === 34) { const t = ref('type', word()); ensure(types[t]); s = put(hi, `make(${t})`); }
-    else if (op === 35) { const t = ref('type', word()); ensure(types[t]?.startsWith('[')); s = put(a, `arr(${t},${register(b)})`); }
+    else if (op === 35) {
+      const t = ref('type', word()); ensure(types[t]?.startsWith('['));
+      intArrays ||= types[t] === '[I';
+      s = put(a, `arr(${t},${register(b)})`);
+    }
     else if (op === 36 || op === 37) {
       const t = ref('type', word()); ensure(types[t]?.startsWith('['));
       const values = group(op === 37);
@@ -217,7 +221,7 @@ function translate(dex: CanvasDex, body: MethodBody, budget: Budget) {
   }
   source += '}';
   ensure((budget.source -= source.length) >= 0, '生成代码超限');
-  return { id, source, calls };
+  return { id, source, calls, intArrays };
 }
 
 // Propagate asynchronous boundaries only from APIs that read data or decode
@@ -279,9 +283,14 @@ export function compileCanvas(dex: CanvasDex) {
       source.replace(/@(\d+)@/g, (_, target) => asyncIds.has(Number(target)) ? 'await ' : '');
   }).join(',\n');
   const traps = Object.fromEntries(dex.bodies.filter(body => body.handlers.length).map(body => [body.id, body.handlers]));
+  // Only synchronous pixel transforms may lend their local int[] buffers
+  // to a later transform. The runtime separately tracks escaping references.
+  const pixelMethods = parts.filter(part => part.intArrays && !asyncIds.has(part.id) &&
+    [...part.calls].some(i => types[methods[i].owner] === 'Landroid/graphics/Bitmap;' &&
+      methods[i].name === 'getPixels')).map(part => part.id);
   return {
     script: '({F,Fb,D,Db,str,make,arr,fill,clazz,checkCast,isA,dynamic,invoke,get,set,load,store,getAt,setAt,lengthOf,cmp,divide,cast,tick,trap,fail})=>({' + code + '})',
     references: budget.references,
-    data: { ...dex.info, traps }
+    data: { ...dex.info, traps, pixelMethods }
   };
 }

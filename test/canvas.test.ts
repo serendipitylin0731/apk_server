@@ -373,6 +373,77 @@ test('primitive arrays use their storage width, including resized copies', () =>
   assert.ok(values[2] instanceof Int32Array);
 });
 
+test('only synchronous DEX methods that read pixels into local int arrays qualify for reuse', () => {
+  const dex: CanvasDex = {
+    info: { types: ['LF;', '[I', 'Landroid/graphics/Bitmap;', 'Landroid/graphics/BitmapFactory;'],
+      parents: [-1, -1, -1, -1], strings: [], initial: [], fields: [], methods: [
+        { owner: 0, name: 'transform', args: [], result: 'V', static: true },
+        { owner: 2, name: 'getPixels', args: ['[I', 'I', 'I', 'I', 'I', 'I', 'I'], result: 'V' },
+        { owner: 3, name: 'decodeStream', args: ['Ljava/io/InputStream;'], result: 'Landroid/graphics/Bitmap;', static: true }
+      ] },
+    bodies: [{ id: 0, inputs: 0, registers: 8, handlers: [], code: Buffer.alloc(0) }]
+  };
+  const method = (...words: number[]) => {
+    const code = Buffer.alloc(words.length * 2);
+    words.forEach((v, i) => code.writeUInt16LE(v, i * 2));
+    dex.bodies[0].code = code;
+    return compileCanvas(dex).data.pixelMethods;
+  };
+  const make = [0x2123, 1], read = [0x0874, 1, 0], asyncCall = [0x1071, 2, 0];
+  assert.deepEqual(method(...make, ...read, 14), [0]);
+  assert.deepEqual(method(...make, 14), []);
+  assert.deepEqual(method(...read, 14), []);
+  assert.deepEqual(method(...make, ...read, ...asyncCall, 14), []);
+});
+
+test('private pixel buffers are cleared and reused within a draw, escaped arrays keep their contents', () => {
+  type Link = {
+    invoke(i: number, mode: number, ...items: unknown[]): unknown;
+    arr(t: number, n: number, items?: unknown[]): Int32Array;
+    store(i: number, v: unknown): void; set(target: object, i: number, v: unknown): void;
+    setAt(target: unknown[], i: number, v: unknown): void;
+  };
+  type Runtime = { start(): void; reset(): void; api(name: string, fn: () => void): void };
+  let ops!: Link, runtime!: Runtime, current!: Int32Array;
+  let size = 8;
+  let use: (array: Int32Array) => unknown = () => 0;
+  launch({ types: ['LT;', '[I', '[Ljava/lang/Object;', 'Ltest/Holder;', 'Ljava/lang/Object;'],
+    parents: [4, -1, -1, -1, -1], fields: [{ owner: 0, name: 'data', type: '[I' }], methods: [
+      { owner: 0, name: 'process', args: [], result: 'V' },
+      { owner: 3, name: 'save', args: ['[I'], result: 'V' }
+    ], initial: [], pixelMethods: [0], memory: 6 * 1024 }, (link: Link) => {
+    ops = link;
+    return { 0: () => {
+      current = ops.arr(1, size);
+      assert.equal(current.length, size);
+      assert.ok(current.every(n => n === 0));
+      current.fill(73);
+      return use(current);
+    } };
+  }, [(env: Runtime) => { runtime = env; env.start = () => {}; env.api('Holder', () => {}); }], 0, () => []);
+  const run = () => { ops.invoke(0, 3); return current; };
+  const first = run();
+  size = 4;
+  assert.equal(first.buffer, run().buffer);
+  runtime.reset();
+  assert.notEqual(first.buffer, run().buffer);
+  for (const escape of [
+    (v: Int32Array) => v, (v: Int32Array) => ops.store(0, v),
+    (v: Int32Array) => ops.set({ fields: {} }, 0, v),
+    (v: Int32Array) => ops.setAt([0], 0, v),
+    (v: Int32Array) => ops.arr(2, 1, [v]),
+    (v: Int32Array) => ops.invoke(1, 3, v)
+  ]) {
+    use = escape;
+    const held = run();
+    use = () => 0;
+    const next = run();
+    assert.notEqual(held.buffer, next.buffer);
+    next.fill(12);
+    assert.ok(held.every(n => n === 73));
+  }
+});
+
 test('temporary pixel buffers share a peak, live samples cover only future allocations', () => {
   type Runtime = { start(): void; reset(): void; allocate(n: number, temporary?: boolean): void };
   let runtime!: Runtime;
